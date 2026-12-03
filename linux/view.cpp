@@ -1,34 +1,196 @@
-
-#include "webview.h"
+#include <webview/webview.h>
+#include <libsoup/soup.h>
 #include "resources.h"
+#include <iostream>
 
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
-#include <iostream>
-
-#ifdef __linux__
-#include <webkit2/webkit2.h>
+#include <unordered_map>
+#include <mutex>
+#include <chrono>
+#include <cstdlib>
+#include <gio/gio.h>
 #include <libsoup/soup.h>
-#endif
-
-#ifndef VADER_DEV
-#define VADER_DEV 0
-#endif
-
-#ifndef VADER_DEV_URL
-#error "VADER_DEV_URL must be defined by the build system"
-#endif
-
+#include <iomanip>
+#include <ctime>
 namespace fs = std::filesystem;
 
-// --------------------------------------------------
-// File system helpers
-// --------------------------------------------------
+#if !VADER_DEV
+static void serveEmbeddedResource(
+    SoupServer*,
+    SoupServerMessage* message,
+    const char* path,
+    GHashTable*,
+    gpointer
+) {
+    std::string resourcePath = path ? path : "/";
 
+    if (resourcePath.empty() || resourcePath == "/") {
+        resourcePath = "index.html";
+    } else if (resourcePath.front() == '/') {
+        resourcePath.erase(0, 1);
+    }
+
+    if (!resourcePath.empty() && resourcePath.back() == '/') {
+        resourcePath += "index.html";
+    }
+
+    const EmbeddedResource* resource = findResource(resourcePath);
+    if (!resource && resourcePath.find('.') == std::string::npos) {
+        resource = findResource("index.html");
+    }
+
+    if (!resource) {
+        static const char notFound[] = "Not Found";
+        soup_server_message_set_status(message, SOUP_STATUS_NOT_FOUND, nullptr);
+        soup_server_message_set_response(
+            message,
+            "text/plain",
+            SOUP_MEMORY_STATIC,
+            notFound,
+            sizeof(notFound) - 1
+        );
+        return;
+    }
+
+    soup_server_message_set_status(message, SOUP_STATUS_OK, nullptr);
+    soup_server_message_set_response(
+        message,
+        resource->mimeType,
+        SOUP_MEMORY_COPY,
+        reinterpret_cast<const char*>(resource->data),
+        resource->size
+    );
+}
+
+static SoupServer* startEmbeddedResourceServer() {
+    SoupServer* server = soup_server_new(nullptr, nullptr);
+    soup_server_add_handler(
+        server,
+        nullptr,
+        serveEmbeddedResource,
+        nullptr,
+        nullptr
+    );
+
+    GError* error = nullptr;
+    if (!soup_server_listen_local(
+            server,
+            0,
+            SOUP_SERVER_LISTEN_IPV4_ONLY,
+            &error
+        )) {
+        std::cerr << "Failed to start embedded frontend server: "
+                  << (error ? error->message : "unknown error")
+                  << std::endl;
+        if (error) {
+            g_error_free(error);
+        }
+        g_object_unref(server);
+        return nullptr;
+    }
+
+    return server;
+}
+#endif
+
+
+bool deleteFile(const std::string& path) {
+    try {
+        return fs::remove(path);
+    }
+    catch (...) {
+        return false;
+    }
+}
+static std::unordered_map<std::string, std::string> memoryStore;
+static std::mutex memoryMutex;
+
+void memorySet(const std::string& key,
+               const std::string& value) {
+    std::lock_guard<std::mutex> lock(memoryMutex);
+    memoryStore[key] = value;
+}
+
+std::string memoryGet(const std::string& key) {
+    std::lock_guard<std::mutex> lock(memoryMutex);
+
+    auto it = memoryStore.find(key);
+
+    return it != memoryStore.end() ? it->second : "";
+}
+
+bool memoryDelete(const std::string& key) {
+    std::lock_guard<std::mutex> lock(memoryMutex);
+    return memoryStore.erase(key) > 0;
+}
+
+void memoryClear() {
+    std::lock_guard<std::mutex> lock(memoryMutex);
+    memoryStore.clear();
+}
+bool openExternal(const std::string& url) {
+    GError* error = nullptr;
+
+    gboolean result =
+        g_app_info_launch_default_for_uri(
+            url.c_str(),
+            nullptr,
+            &error
+        );
+
+    if (error) {
+        std::cerr << error->message << std::endl;
+        g_error_free(error);
+    }
+
+    return result;
+}
+bool showInFolder(const std::string& path) {
+    try {
+        fs::path target = fs::absolute(path);
+
+        if (!fs::exists(target)) {
+            return false;
+        }
+
+        fs::path directory =
+            fs::is_directory(target)
+                ? target
+                : target.parent_path();
+
+        return openExternal(
+            "file://" + directory.string()
+        );
+    }
+    catch (...) {
+        return false;
+    }
+}
+void logMessage(const std::string& message) {
+    static std::mutex logMutex;
+
+    std::lock_guard<std::mutex> lock(logMutex);
+
+    fs::path logPath =
+        fs::current_path() / "vader.log";
+
+    std::ofstream file(logPath, std::ios::app);
+
+    if (file.is_open()) {
+        auto now = std::chrono::system_clock::now();
+        auto time = std::chrono::system_clock::to_time_t(now);
+
+        file << "[" << std::put_time(
+            std::localtime(&time), "%Y-%m-%d %H:%M:%S"
+        ) << "] " << message << '\n';
+    }
+}
 std::string readFile(const std::string& path) {
-    std::ifstream file(path, std::ios::binary);
+
+    std::ifstream file(path);
 
     if (!file.is_open()) {
         return "";
@@ -40,11 +202,10 @@ std::string readFile(const std::string& path) {
     return buffer.str();
 }
 
-bool writeFile(
-    const std::string& path,
-    const std::string& content
-) {
-    std::ofstream file(path, std::ios::binary);
+
+bool writeFile(const std::string& path, const std::string& content) {
+
+    std::ofstream file(path);
 
     if (!file.is_open()) {
         return false;
@@ -52,337 +213,297 @@ bool writeFile(
 
     file << content;
 
-    return file.good();
+    return true;
 }
 
-// --------------------------------------------------
-// Linux embedded resource scheme
-// --------------------------------------------------
+static std::string jsonEscape(const std::string& value) {
+    std::string result;
 
-#ifdef __linux__
-
-static void handleVaderScheme(
-    WebKitURISchemeRequest* request,
-    gpointer
-) {
-    const char* requestPath =
-        webkit_uri_scheme_request_get_path(request);
-
-    std::string path = requestPath ? requestPath : "/";
-
-    while (!path.empty() && path.front() == '/') {
-        path.erase(path.begin());
+    for (unsigned char c : value) {
+        switch (c) {
+            case '"': result += "\\\""; break;
+            case '\\': result += "\\\\"; break;
+            case '\n': result += "\\n"; break;
+            case '\r': result += "\\r"; break;
+            case '\t': result += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buffer[7];
+                    snprintf(buffer, sizeof(buffer), "\\u%04x", c);
+                    result += buffer;
+                } else {
+                    result += static_cast<char>(c);
+                }
+        }
     }
 
-    if (path.empty()) {
-        path = "index.html";
-    }
-
-    const EmbeddedResource* resource = findResource(path);
-
-    if (!resource) {
-        GError* error = g_error_new_literal(
-            G_IO_ERROR,
-            G_IO_ERROR_NOT_FOUND,
-            "Embedded resource not found"
-        );
-
-        webkit_uri_scheme_request_finish_error(
-            request,
-            error
-        );
-
-        g_error_free(error);
-        return;
-    }
-
-    GInputStream* stream =
-        g_memory_input_stream_new_from_data(
-            resource->data,
-            resource->size,
-            nullptr
-        );
-
-    WebKitURISchemeResponse* response =
-        webkit_uri_scheme_response_new(
-            stream,
-            static_cast<gint64>(resource->size)
-        );
-
-    webkit_uri_scheme_response_set_status(
-        response,
-        200,
-        "OK"
-    );
-
-    webkit_uri_scheme_response_set_content_type(
-        response,
-        resource->mimeType
-    );
-
-    SoupMessageHeaders* headers =
-        soup_message_headers_new(
-            SOUP_MESSAGE_HEADERS_RESPONSE
-        );
-
-    soup_message_headers_append(
-        headers,
-        "Access-Control-Allow-Origin",
-        "*"
-    );
-
-    soup_message_headers_append(
-        headers,
-        "Access-Control-Allow-Methods",
-        "GET, OPTIONS"
-    );
-
-    soup_message_headers_append(
-        headers,
-        "Access-Control-Allow-Headers",
-        "Content-Type"
-    );
-
-    webkit_uri_scheme_response_set_http_headers(
-        response,
-        headers
-    );
-
-    webkit_uri_scheme_request_finish_with_response(
-        request,
-        response
-    );
-
-    g_object_unref(response);
-    g_object_unref(stream);
+    return result;
 }
+std::string httpRequest(const std::string& request) {
+    size_t first = request.find('|');
 
-static void registerVaderScheme() {
-    WebKitWebContext* context =
-        webkit_web_context_get_default();
+    if (first == std::string::npos)
+        return R"({"error":"Invalid request"})";
 
-    webkit_web_context_register_uri_scheme(
-        context,
-        "vader",
-        handleVaderScheme,
+    size_t second = request.find('|', first + 1);
+
+    std::string method = request.substr(0, first);
+    std::string url = request.substr(
+        first + 1,
+        second == std::string::npos
+            ? std::string::npos
+            : second - first - 1
+    );
+
+    std::string body = second == std::string::npos
+        ? ""
+        : request.substr(second + 1);
+
+    SoupSession* session = soup_session_new();
+
+    SoupMessage* message = soup_message_new(
+        method.c_str(),
+        url.c_str()
+    );
+
+    if (!message) {
+        g_object_unref(session);
+        return R"({"error":"Invalid URL or HTTP method"})";
+    }
+
+    if (!body.empty()) {
+        GBytes* bytes = g_bytes_new(
+            body.data(),
+            body.size()
+        );
+
+        soup_message_set_request_body_from_bytes(
+            message,
+            "application/json",
+            bytes
+        );
+    }
+
+    GError* error = nullptr;
+
+    GBytes* response = soup_session_send_and_read(
+        session,
+        message,
         nullptr,
-        nullptr
+        &error
     );
 
-    WebKitSecurityManager* security =
-        webkit_web_context_get_security_manager(context);
+    if (!response) {
+        std::string errorMessage =
+            error ? error->message : "Unknown HTTP error";
 
-    webkit_security_manager_register_uri_scheme_as_local(
-        security,
-        "vader"
+        if (error)
+            g_error_free(error);
+
+        g_object_unref(message);
+        g_object_unref(session);
+
+        return "{\"error\":\"" +
+            jsonEscape(errorMessage) + "\"}";
+    }
+
+    gsize responseSize = 0;
+
+    const char* responseData =
+        static_cast<const char*>(
+            g_bytes_get_data(response, &responseSize)
+        );
+
+    std::string responseBody(
+        responseData,
+        responseSize
     );
 
-    webkit_security_manager_register_uri_scheme_as_secure(
-        security,
-        "vader"
-    );
+    unsigned int status =
+        soup_message_get_status(message);
 
-    webkit_security_manager_register_uri_scheme_as_cors_enabled(
-        security,
-        "vader"
-    );
+    std::string result =
+        "{\"status\":" + std::to_string(status) +
+        ",\"body\":\"" + jsonEscape(responseBody) + "\"}";
+
+    g_bytes_unref(response);
+    g_object_unref(message);
+    g_object_unref(session);
+
+    return result;
 }
-
-#endif
-
-// --------------------------------------------------
-// Main application
-// --------------------------------------------------
-
 int main() {
-
-#ifdef __linux__
-    registerVaderScheme();
-#endif
 
     webview::webview w(true, nullptr);
 
-    w.set_title("Vader");
+    w.set_title("test");
     w.set_size(1280, 720, WEBVIEW_HINT_NONE);
 
-    // ----------------------------------------------
-    // Native file access
-    // ----------------------------------------------
 
-    w.bind(
-        "readFile",
-        [](const std::string& path) -> std::string {
-            return readFile(path);
+     // Delete file
+w.bind("deleteFile",
+    [](const std::string& path) -> std::string {
+        return deleteFile(path)
+            ? "true"
+            : "false";
+    }
+);
+
+// Open external URL
+w.bind("openExternal",
+    [](const std::string& url) -> std::string {
+        return openExternal(url)
+            ? "true"
+            : "false";
+    }
+);
+
+// Show file in folder
+w.bind("showInFolder",
+    [](const std::string& path) -> std::string {
+        return showInFolder(path)
+            ? "true"
+            : "false";
+    }
+);
+
+// HTTP
+w.bind("http",
+    [](const std::string& request) -> std::string {
+        return httpRequest(request);
+    }
+);
+
+// Memory
+w.bind("memorySet",
+    [](const std::string& request) -> std::string {
+        auto pos = request.find('|');
+
+        if (pos == std::string::npos)
+            return "false";
+
+        memorySet(
+            request.substr(0, pos),
+            request.substr(pos + 1)
+        );
+
+        return "true";
+    }
+);
+
+w.bind("memoryGet",
+    [](const std::string& key) -> std::string {
+        return memoryGet(key);
+    }
+);
+
+w.bind("memoryDelete",
+    [](const std::string& key) -> std::string {
+        return memoryDelete(key) ? "true" : "false";
+    }
+);
+
+w.bind("memoryClear",
+    [](const std::string&) -> std::string {
+        memoryClear();
+        return "true";
+    }
+);
+
+// Logging
+w.bind("log",
+    [](const std::string& message) -> std::string {
+        logMessage(message);
+        return "true";
+    }
+);
+
+// Window resizing
+w.bind("setWindowSize",
+    [&w](const std::string& dimensions) -> std::string {
+        auto pos = dimensions.find('|');
+
+        if (pos == std::string::npos)
+            return "false";
+
+        try {
+            int width = std::stoi(dimensions.substr(0, pos));
+            int height = std::stoi(dimensions.substr(pos + 1));
+
+            if (width <= 0 || height <= 0)
+                return "false";
+
+            w.set_size(width, height, WEBVIEW_HINT_NONE);
+
+            return "true";
         }
-    );
-
-    w.bind(
-        "writeFile",
-        [](const std::string& req) -> std::string {
-            auto split = req.find('|');
-
-            if (split == std::string::npos) {
-                return R"({"success":false})";
-            }
-
-            std::string path = req.substr(0, split);
-            std::string content = req.substr(split + 1);
-
-            bool result = writeFile(path, content);
-
-            return result
-                ? R"({"success":true})"
-                : R"({"success":false})";
+        catch (...) {
+            return "false";
         }
-    );
+    }
+);
 
-    // ----------------------------------------------
-    // Platform detection
-    // ----------------------------------------------
+// tell the webview it is a linux environment
+w.bind("getPlatform",
+    [](const std::string&) -> std::string {
+        return "linux";
+    }
+);
 
-    w.bind(
-        "getPlatform",
-        [](const std::string&) -> std::string {
 
-#ifdef _WIN32
-            return "windows";
-#elif __linux__
-            return "linux";
-#elif __APPLE__
-            return "macos";
-#else
-            return "unknown";
-#endif
 
-        }
-    );
-
-    // ----------------------------------------------
-    // Directory listing
-    // ----------------------------------------------
-
-    w.bind(
-        "listDir",
-        [](const std::string& dir) -> std::string {
-            std::string result = "[";
-            bool first = true;
-
-            try {
-                for (const auto& entry : fs::directory_iterator(dir)) {
-                    if (!first) {
-                        result += ",";
-                    }
-
-                    result += "\"";
-                    result += entry.path().filename().string();
-                    result += "\"";
-
-                    first = false;
-                }
-            }
-            catch (...) {
-                return "[]";
-            }
-
-            result += "]";
-
-            return result;
-        }
-    );
-
-    // ----------------------------------------------
-    // JavaScript API
-    // ----------------------------------------------
-
-    w.init(R"JS(
-
-        // requestIdleCallback fallback
-        if (!window.requestIdleCallback) {
-            window.requestIdleCallback = function(callback, options = {}) {
-                return setTimeout(() => {
-                    const start = Date.now();
-
-                    callback({
-                        didTimeout: false,
-                        timeRemaining: () =>
-                            Math.max(0, 50 - (Date.now() - start))
-                    });
-
-                }, 1);
-            };
-        }
-
-        if (!window.cancelIdleCallback) {
-            window.cancelIdleCallback = function(id) {
-                clearTimeout(id);
-            };
-        }
-
-        // Native Vader API
-        window.Vader = {
-
-            fs: {
-
-                readFile(path) {
-                    return readFile(path);
-                },
-
-                writeFile(path, content) {
-                    return JSON.parse(
-                        writeFile(path + "|" + content)
-                    );
-                },
-
-                listDir(path) {
-                    return JSON.parse(
-                        listDir(path)
-                    );
-                }
-
-            },
-
-            os: {
-
-                platform() {
-                    return getPlatform();
-                }
-
-            }
-
-        };
-
-    )JS");
-
-    // ----------------------------------------------
-    // Load frontend
-    // ----------------------------------------------
+    SoupServer* embeddedServer = nullptr;
 
 #if VADER_DEV
-
-    // Development: developer-defined URL
     w.navigate(VADER_DEV_URL);
-
 #else
+    embeddedServer = startEmbeddedResourceServer();
+    if (!embeddedServer) {
+        return 1;
+    }
 
-#ifdef __linux__
+    GSList* serverUris = soup_server_get_uris(embeddedServer);
+    if (!serverUris || !serverUris->data) {
+        std::cerr << "Embedded frontend server did not provide a local URL."
+                  << std::endl;
+        if (serverUris) {
+            for (GSList* item = serverUris; item; item = item->next) {
+                g_uri_unref(static_cast<GUri*>(item->data));
+            }
+            g_slist_free(serverUris);
+        }
+        soup_server_disconnect(embeddedServer);
+        g_object_unref(embeddedServer);
+        return 1;
+    }
 
-    // Linux production: embedded frontend
-    w.navigate("vader://index.html");
+    GUri* serverUri = static_cast<GUri*>(serverUris->data);
+    const int serverPort = g_uri_get_port(serverUri);
+    for (GSList* item = serverUris; item; item = item->next) {
+        g_uri_unref(static_cast<GUri*>(item->data));
+    }
+    g_slist_free(serverUris);
 
-#else
+    if (serverPort <= 0) {
+        std::cerr << "Embedded frontend server returned an invalid port."
+                  << std::endl;
+        soup_server_disconnect(embeddedServer);
+        g_object_unref(embeddedServer);
+        return 1;
+    }
 
-    // Non-Linux production fallback
-    w.navigate(VADER_DEV_URL);
-
+    w.navigate(
+        "http://127.0.0.1:" + std::to_string(serverPort) + "/"
+    );
 #endif
-
-#endif
-
-    // ----------------------------------------------
-    // Run application
-    // ----------------------------------------------
 
     w.run();
+
+    if (embeddedServer) {
+        soup_server_disconnect(embeddedServer);
+        g_object_unref(embeddedServer);
+    }
+
 
     return 0;
 }
