@@ -1,3 +1,5 @@
+package com.example.Postly
+
 import android.app.AlertDialog
 import android.content.Context
 import android.content.pm.PackageManager
@@ -22,7 +24,8 @@ import java.util.concurrent.TimeUnit
 class AndroidBridge(
     private val activity: ComponentActivity,
     private val webView: WebView,
-    private val baseUrl: String
+    private val baseUrl: String,
+    private val reportError: (String, String, Throwable?) -> Unit
 ) {
     private val PERMISSION_REQUEST_CODE = 9001
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -71,6 +74,7 @@ class AndroidBridge(
         securePrefs.edit().putString(key, value).apply()
         true
     } catch (e: Exception) {
+        reportError("SECURE_STORE_WRITE_FAILED", e.message ?: "Secure store write failed", e)
         false
     }
 }
@@ -134,10 +138,14 @@ class AndroidBridge(
                 val response = try {
                     httpClient.newCall(request).execute()
                 } catch (e: IOException) {
-                    sendHttpErrorResponse(requestId, "Network error: ${e.message}")
+                    val message = "Network error: ${e.message ?: "I/O failure"}"
+                    reportError("NATIVE_HTTP_IO_ERROR", message, e)
+                    sendHttpErrorResponse(requestId, "NATIVE_HTTP_IO_ERROR", message)
                     return@launch
                 } catch (e: Exception) {
-                    sendHttpErrorResponse(requestId, "Request failed: ${e.message}")
+                    val message = "Request failed: ${e.message ?: e.javaClass.simpleName}"
+                    reportError("NATIVE_HTTP_REQUEST_ERROR", message, e)
+                    sendHttpErrorResponse(requestId, "NATIVE_HTTP_REQUEST_ERROR", message)
                     return@launch
                 }
 
@@ -163,16 +171,19 @@ class AndroidBridge(
                 sendToWebView("nativeHttpResponse", responseObj.toString())
 
             } catch (e: Exception) {
-                sendHttpErrorResponse("", "HTTP request error: ${e.message}")
+                val message = "HTTP request error: ${e.message ?: e.javaClass.simpleName}"
+                reportError("NATIVE_HTTP_BRIDGE_ERROR", message, e)
+                sendHttpErrorResponse("", "NATIVE_HTTP_BRIDGE_ERROR", message)
             }
         }
     }
 
     // Helper to send error response
-    private fun sendHttpErrorResponse(requestId: String, error: String) {
+    private fun sendHttpErrorResponse(requestId: String, errorCode: String, error: String) {
         val errorResponse = JSONObject().apply {
             put("id", requestId)
             put("success", false)
+            put("errorCode", errorCode)
             put("error", error)
             put("status", 0)
             put("body", "")
@@ -187,7 +198,11 @@ class AndroidBridge(
                 val js = "if (window['$eventName']) window['$eventName']($data);"
                 webView.evaluateJavascript(js, null)
             } catch (e: Exception) {
-                // Log error or handle silently
+                reportError(
+                    "NATIVE_BRIDGE_DELIVERY_ERROR",
+                    "Could not deliver $eventName to the WebView",
+                    e
+                )
             }
         }
     }
@@ -204,6 +219,7 @@ class AndroidBridge(
             }
             true
         } catch (e: Exception) {
+            reportError("NATIVE_FILE_WRITE_ERROR", e.message ?: "File write failed", e)
             false
         }
 
