@@ -436,8 +436,9 @@ static std::string processExec(const json& a) {
     for (auto& s : argvS) argv.push_back(s.c_str());
     argv.push_back(nullptr);
 
-    GSubprocessFlags flags = G_SUBPROCESS_FLAGS_STDOUT_PIPE |
-                             G_SUBPROCESS_FLAGS_STDERR_PIPE;
+    GSubprocessFlags flags = static_cast<GSubprocessFlags>(
+        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE
+    );
     GSubprocess* p = g_subprocess_newv(argv.data(), flags, &err);
     if (!p) {
         std::string e = err ? err->message : "spawn failed";
@@ -457,15 +458,14 @@ static std::string processExec(const json& a) {
     return r.dump();
 }
 
-static gboolean onProcExit(GPid pid, gint status, gpointer data) {
+static void onProcExit(GPid pid, gint status, gpointer data) {
     int id = GPOINTER_TO_INT(data);
     emitEvent("process.exit", json{{"id", id}, {"code", status}});
     {
         std::lock_guard<std::mutex> lk(g_processMutex);
         g_processes.erase(id);
     }
-    g_spawn_close_pid(pid);
-    return G_SOURCE_REMOVE;
+    g_spawn_close_pid(pid); 
 }
 
 static std::string processSpawn(const json& a) {
