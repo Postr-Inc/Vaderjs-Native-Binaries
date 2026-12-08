@@ -12,6 +12,10 @@ using System.Text.Json;
 using System.Threading.Tasks;
 using System.Runtime.InteropServices;
 using Windows.Security.Credentials;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.Storage.Pickers;
+using Windows.System;
+using Windows.ApplicationModel;
 
 namespace App1
 {
@@ -46,39 +50,39 @@ namespace App1
         private static readonly string _storagePath;
         private static readonly object _fileLock = new object();
         private static byte[]? _deviceKey = null;
+        private static byte[]? _encryptionKey = null;
 
         static AutoSecureStorage()
         {
             _storagePath = Path.Combine(AppContext.BaseDirectory, "secure", "auto_vault.dat");
             Directory.CreateDirectory(Path.GetDirectoryName(_storagePath)!);
             
-            // Initialize device key on first access
             InitializeDeviceKey();
+            
+            if (_deviceKey != null)
+            {
+                _encryptionKey = DeriveEncryptionKey(_deviceKey);
+            }
         }
 
-        // ===== DEVICE KEY GENERATION =====
         private static void InitializeDeviceKey()
         {
             try
             {
-                // Try Windows Credential Manager first (most secure)
                 if (TryGetCredentialManagerKey(out var key))
                 {
                     _deviceKey = key;
                     return;
                 }
 
-                // Fallback: Generate a stable device-specific key
                 string deviceId = GetDeviceId();
                 using var sha = SHA256.Create();
                 _deviceKey = sha.ComputeHash(Encoding.UTF8.GetBytes($"VaderJS-DeviceKey-{deviceId}"));
                 
-                // Store in Credential Manager for future use
                 StoreInCredentialManager(_deviceKey);
             }
             catch
             {
-                // Ultimate fallback: app-specific but less secure
                 using var sha = SHA256.Create();
                 _deviceKey = sha.ComputeHash(Encoding.UTF8.GetBytes("VaderJS-Fallback-Key"));
             }
@@ -86,7 +90,6 @@ namespace App1
 
         private static string GetDeviceId()
         {
-            // Combine multiple machine identifiers for uniqueness
             var identifiers = new List<string>
             {
                 Environment.MachineName,
@@ -115,10 +118,7 @@ namespace App1
                 }
                 return "non-windows-guid";
             }
-            catch
-            {
-                return "error-guid";
-            }
+            catch { return "error-guid"; }
         }
 
         private static bool TryGetCredentialManagerKey(out byte[] key)
@@ -154,15 +154,12 @@ namespace App1
             catch { }
         }
 
-        // ===== ENCRYPTION METHODS =====
         public static string Encrypt(string plaintext)
         {
-            if (_deviceKey == null) throw new InvalidOperationException("Device key not initialized");
+            if (_encryptionKey == null) throw new InvalidOperationException("Encryption key not initialized");
             
             using var aes = Aes.Create();
-            
-            // Use device key as the base, derive actual encryption key
-            aes.Key = DeriveEncryptionKey(_deviceKey);
+            aes.Key = _encryptionKey;
             aes.GenerateIV();
 
             using var encryptor = aes.CreateEncryptor();
@@ -181,12 +178,12 @@ namespace App1
 
         public static string Decrypt(string ciphertext)
         {
-            if (_deviceKey == null) throw new InvalidOperationException("Device key not initialized");
+            if (_encryptionKey == null) throw new InvalidOperationException("Encryption key not initialized");
             
             byte[] data = Convert.FromBase64String(ciphertext);
             
             using var aes = Aes.Create();
-            aes.Key = DeriveEncryptionKey(_deviceKey);
+            aes.Key = _encryptionKey;
             
             byte[] iv = new byte[aes.IV.Length];
             Array.Copy(data, 0, iv, 0, iv.Length);
@@ -202,26 +199,17 @@ namespace App1
 
         private static byte[] DeriveEncryptionKey(byte[] deviceKey)
         {
-            // Add some salt to make it unique per app
             byte[] salt = Encoding.UTF8.GetBytes("VaderJS-Encryption-Salt");
-            
-            using var pbkdf2 = new Rfc2898DeriveBytes(
-                deviceKey,
-                salt,
-                10000,
-                HashAlgorithmName.SHA256
-            );
-            return pbkdf2.GetBytes(32); // 256-bit key
+            using var pbkdf2 = new Rfc2898DeriveBytes(deviceKey, salt, 10000, HashAlgorithmName.SHA256);
+            return pbkdf2.GetBytes(32);
         }
 
-        // ===== STORAGE OPERATIONS =====
         public static void Set(string key, string value)
         {
             lock (_fileLock)
             {
                 var store = LoadStore();
-                string encrypted = Encrypt(value);
-                store[key] = encrypted;
+                store[key] = Encrypt(value);
                 SaveStore(store);
             }
         }
@@ -233,14 +221,8 @@ namespace App1
                 var store = LoadStore();
                 if (store.TryGetValue(key, out string encrypted))
                 {
-                    try
-                    {
-                        return Decrypt(encrypted);
-                    }
-                    catch (CryptographicException)
-                    {
-                        return null; // Corrupted or tampered data
-                    }
+                    try { return Decrypt(encrypted); }
+                    catch (CryptographicException) { return null; }
                 }
                 return null;
             }
@@ -252,20 +234,14 @@ namespace App1
             {
                 var store = LoadStore();
                 bool removed = store.Remove(key);
-                if (removed)
-                {
-                    SaveStore(store);
-                }
+                if (removed) SaveStore(store);
                 return removed;
             }
         }
 
         public static void Clear()
         {
-            lock (_fileLock)
-            {
-                SaveStore(new Dictionary<string, string>());
-            }
+            lock (_fileLock) { SaveStore(new Dictionary<string, string>()); }
         }
 
         public static Dictionary<string, string> GetAll()
@@ -274,36 +250,24 @@ namespace App1
             {
                 var store = LoadStore();
                 var result = new Dictionary<string, string>();
-                
                 foreach (var kvp in store)
                 {
-                    try
-                    {
-                        result[kvp.Key] = Decrypt(kvp.Value);
-                    }
-                    catch { } // Skip corrupted entries
+                    try { result[kvp.Key] = Decrypt(kvp.Value); }
+                    catch { }
                 }
-                
                 return result;
             }
         }
 
-        // ===== PRIVATE STORAGE METHODS =====
         private static Dictionary<string, string> LoadStore()
         {
-            if (!File.Exists(_storagePath))
-                return new Dictionary<string, string>();
-
+            if (!File.Exists(_storagePath)) return new Dictionary<string, string>();
             try
             {
                 string json = File.ReadAllText(_storagePath);
-                return JsonSerializer.Deserialize<Dictionary<string, string>>(json)
-                       ?? new Dictionary<string, string>();
+                return JsonSerializer.Deserialize<Dictionary<string, string>>(json) ?? new Dictionary<string, string>();
             }
-            catch
-            {
-                return new Dictionary<string, string>();
-            }
+            catch { return new Dictionary<string, string>(); }
         }
 
         private static void SaveStore(Dictionary<string, string> store)
@@ -312,11 +276,7 @@ namespace App1
             File.WriteAllText(_storagePath, json);
         }
 
-        // ===== PUBLIC API FOR WEB =====
-        public static bool IsAvailable()
-        {
-            return _deviceKey != null;
-        }
+        public static bool IsAvailable() => _deviceKey != null;
     }
 
     // ==================== Main Window ====================
@@ -343,14 +303,18 @@ namespace App1
             MyWebView.Source = new Uri(WebViewUrl);
             InitializeWebView();
         } 
+
         private async void InitializeWebView()
         {
             try
             {
                 await MyWebView.EnsureCoreWebView2Async();
                 MyWebView.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
-                
                 MyWebView.CoreWebView2.Settings.IsWebMessageEnabled = true;
+                
+                // Allow native file dialogs and notifications
+                MyWebView.CoreWebView2.Settings.AreDefaultScriptDialogsEnabled = true;
+                
                 Logger.Log("WebView2 initialized and ready for messages");
             }
             catch (Exception ex)
@@ -365,8 +329,6 @@ namespace App1
             try
             {
                 string jsonString = args.WebMessageAsJson;
-                Logger.Log($"Received: {jsonString}");
-
                 using var doc = JsonDocument.Parse(jsonString);
                 var root = doc.RootElement;
 
@@ -381,16 +343,53 @@ namespace App1
 
                 switch (command)
                 {
+                    // File System
                     case "writeFile": await HandleWriteFile(requestId, root); break;
                     case "readFile": await HandleReadFile(requestId, root); break;
                     case "deleteFile": await HandleDeleteFile(requestId, root); break;
                     case "listDir": await HandleListDir(requestId, root); break;
+                    
+                    // System & Window
                     case "setWindowSize": HandleSetWindowSize(requestId, root); break;
+                    case "minimizeWindow": this.AppWindow.Minimize(); SendResponse(requestId, true); break;
+                    case "maximizeWindow": 
+                        var presenter = this.AppWindow.Presenter as Microsoft.UI.Windowing.OverlappedPresenter;
+                        if (presenter?.State == Microsoft.UI.Windowing.OverlappedPresenterState.Maximized) presenter.Restore();
+                        else presenter?.Maximize();
+                        SendResponse(requestId, true); 
+                        break;
+                    case "centerWindow":
+                        var displayArea = Microsoft.UI.Windowing.DisplayArea.GetFromWindowId(this.AppWindow.Id, Microsoft.UI.Windowing.DisplayAreaFallback.Nearest);
+                        if (displayArea != null) {
+                            var workArea = displayArea.WorkArea;
+                            this.AppWindow.Move(new Windows.Graphics.PointInt32(
+                                (workArea.Width - this.AppWindow.Size.Width) / 2,
+                                (workArea.Height - this.AppWindow.Size.Height) / 2));
+                        }
+                        SendResponse(requestId, true);
+                        break;
+                    case "getPlatform": SendResponse(requestId, "windows"); break;
+                    case "getTheme": 
+                        var isDark = (this.Content as FrameworkElement)?.ActualTheme == ElementTheme.Dark;
+                        SendResponse(requestId, isDark ? "dark" : "light"); 
+                        break;
+
+                    // OS Integration
                     case "openExternal": HandleOpenExternal(requestId, root); break;
                     case "showInFolder": HandleShowInFolder(requestId, root); break;
+                    case "clipboardWrite": HandleClipboardWrite(requestId, root); break;
+                    case "clipboardRead": await HandleClipboardRead(requestId); break;
+                    case "notify": HandleNotification(requestId, root); break;
+                    
+                    // Native Dialogs
+                    case "pickFolder": await HandlePickFolder(requestId); break;
+                    case "pickFile": await HandlePickFile(requestId); break;
+
+                    // Networking & Storage
                     case "http": await HandleHttpRequest(requestId, root); break;
                     case "memory": HandleMemoryCommands(requestId, root); break;
-                    case "secureStore": await HandleSecureStoreCommands(requestId, root); break; // AUTO-SECURE!
+                    case "secureStore": await HandleSecureStoreCommands(requestId, root); break;
+                    
                     case "ping": SendResponse(requestId, "pong"); break;
                     default: SendErrorResponse(requestId, $"Unknown command: {command}"); break;
                 }
@@ -402,7 +401,7 @@ namespace App1
             }
         }
 
-        #region File Commands (same as before)
+        #region File Commands
         private async Task HandleWriteFile(string requestId, JsonElement root)
         {
             try
@@ -485,38 +484,27 @@ namespace App1
             try
             {
                 string subcommand = root.GetProperty("subcommand").GetString() ?? "";
-                
                 switch (subcommand)
                 {
                     case "set":
                         _memoryStore[root.GetProperty("key").GetString() ?? ""] = root.GetProperty("value").GetRawText();
-                        SendResponse(requestId, true);
-                        break;
+                        SendResponse(requestId, true); break;
                     case "get":
                         _memoryStore.TryGetValue(root.GetProperty("key").GetString() ?? "", out var value);
-                        SendResponse(requestId, value);
-                        break;
+                        SendResponse(requestId, value); break;
                     case "delete":
                         _memoryStore.Remove(root.GetProperty("key").GetString() ?? "");
-                        SendResponse(requestId, true);
-                        break;
+                        SendResponse(requestId, true); break;
                     case "clear":
-                        _memoryStore.Clear();
-                        SendResponse(requestId, true);
-                        break;
-                    default:
-                        SendErrorResponse(requestId, $"Unknown memory command: {subcommand}");
-                        break;
+                        _memoryStore.Clear(); SendResponse(requestId, true); break;
+                    default: SendErrorResponse(requestId, $"Unknown memory command: {subcommand}"); break;
                 }
             }
-            catch (Exception ex)
-            {
-                SendErrorResponse(requestId, $"Memory command failed: {ex.Message}");
-            }
+            catch (Exception ex) { SendErrorResponse(requestId, $"Memory command failed: {ex.Message}"); }
         }
         #endregion
 
-        #region Auto-SecureStore Commands - NO PASSWORD REQUIRED!
+        #region SecureStore Commands
         private async Task HandleSecureStoreCommands(string requestId, JsonElement root)
         {
             try
@@ -528,51 +516,34 @@ namespace App1
                 }
 
                 string subcommand = root.GetProperty("subcommand").GetString() ?? "";
-                
                 switch (subcommand)
                 {
                     case "set":
-{
-    string key = root.GetProperty("key").GetString() ?? "";
-    
-    // Serialize value to JSON string if it's not already a string
-    var valueElement = root.GetProperty("value");
-    string value = valueElement.ValueKind == JsonValueKind.String
-        ? valueElement.GetString()!
-        : valueElement.GetRawText(); // converts object/array to JSON string
-
-    AutoSecureStorage.Set(key, value);
-    SendResponse(requestId, true);
-    break;
-}
+                        {
+                            string key = root.GetProperty("key").GetString() ?? "";
+                            // 🟢 Use GetRawText to preserve string vs number types
+                            string rawValue = root.GetProperty("value").GetRawText(); 
+                            AutoSecureStorage.Set(key, rawValue);
+                            SendResponse(requestId, true);
+                            break;
+                        }
                     case "get":
                         {
                             string key = root.GetProperty("key").GetString() ?? "";
                             string? value = AutoSecureStorage.Get(key);
-                            SendResponse(requestId, value);
+                            SendResponse(requestId, value); 
                             break;
                         }
                     case "delete":
-                        {
-                            string key = root.GetProperty("key").GetString() ?? "";
-                            bool deleted = AutoSecureStorage.Delete(key);
-                            SendResponse(requestId, deleted);
-                            break;
-                        }
+                        SendResponse(requestId, AutoSecureStorage.Delete(root.GetProperty("key").GetString() ?? "")); break;
                     case "clear":
-                        AutoSecureStorage.Clear();
-                        SendResponse(requestId, true);
-                        break;
+                        AutoSecureStorage.Clear(); SendResponse(requestId, true); break;
                     case "getAll":
-                        var allValues = AutoSecureStorage.GetAll();
-                        SendResponse(requestId, allValues);
-                        break;
+                        SendResponse(requestId, AutoSecureStorage.GetAll()); break;
                     case "isAvailable":
-                        SendResponse(requestId, AutoSecureStorage.IsAvailable());
-                        break;
+                        SendResponse(requestId, AutoSecureStorage.IsAvailable()); break;
                     default:
-                        SendErrorResponse(requestId, $"Unknown secureStore command: {subcommand}");
-                        break;
+                        SendErrorResponse(requestId, $"Unknown secureStore command: {subcommand}"); break;
                 }
             }
             catch (Exception ex)
@@ -605,10 +576,7 @@ namespace App1
 
                 SendResponse(requestId, new { status = (int)res.StatusCode, body = content });
             }
-            catch (Exception ex)
-            {
-                SendErrorResponse(requestId, $"HTTP request failed: {ex.Message}");
-            }
+            catch (Exception ex) { SendErrorResponse(requestId, $"HTTP request failed: {ex.Message}"); }
         }
         #endregion
 
@@ -622,10 +590,7 @@ namespace App1
                 this.AppWindow.Resize(new Windows.Graphics.SizeInt32(width, height));
                 SendResponse(requestId, true);
             }
-            catch (Exception ex)
-            {
-                SendErrorResponse(requestId, $"Failed to resize window: {ex.Message}");
-            }
+            catch (Exception ex) { SendErrorResponse(requestId, $"Failed to resize window: {ex.Message}"); }
         }
 
         private void HandleOpenExternal(string requestId, JsonElement root)
@@ -640,10 +605,7 @@ namespace App1
                 }
                 else SendErrorResponse(requestId, "URL is null or empty");
             }
-            catch (Exception ex)
-            {
-                SendErrorResponse(requestId, $"Failed to open URL: {ex.Message}");
-            }
+            catch (Exception ex) { SendErrorResponse(requestId, $"Failed to open URL: {ex.Message}"); }
         }
 
         private void HandleShowInFolder(string requestId, JsonElement root)
@@ -658,10 +620,107 @@ namespace App1
                 }
                 else SendErrorResponse(requestId, "Path is null, empty, or doesn't exist");
             }
-            catch (Exception ex)
+            catch (Exception ex) { SendErrorResponse(requestId, $"Failed to show in folder: {ex.Message}"); }
+        }
+        #endregion
+
+        #region New Native Integrations (Clipboard, Notifications, Dialogs)
+        private void HandleClipboardWrite(string requestId, JsonElement root)
+        {
+            try
             {
-                SendErrorResponse(requestId, $"Failed to show in folder: {ex.Message}");
+                string text = root.GetProperty("text").GetString() ?? "";
+                var dataPackage = new DataPackage();
+                dataPackage.SetText(text);
+                Clipboard.SetContent(dataPackage);
+                SendResponse(requestId, true);
             }
+            catch (Exception ex) { SendErrorResponse(requestId, $"Clipboard write failed: {ex.Message}"); }
+        }
+
+        private async Task HandleClipboardRead(string requestId)
+        {
+            try
+            {
+                var dataPackageView = Clipboard.GetContent();
+                if (dataPackageView.Contains(StandardDataFormats.Text))
+                {
+                    string text = await dataPackageView.GetTextAsync();
+                    SendResponse(requestId, text);
+                }
+                else SendResponse(requestId, "");
+            }
+            catch (Exception ex) { SendErrorResponse(requestId, $"Clipboard read failed: {ex.Message}"); }
+        }
+
+        private void HandleNotification(string requestId, JsonElement root)
+        {
+            try
+            {
+                string title = root.TryGetProperty("title", out var t) ? t.GetString() ?? "Notification" : "Notification";
+                string body = root.TryGetProperty("body", out var b) ? b.GetString() ?? "" : "";
+                
+                // Using standard Windows toast notification via App SDK
+                var notification = new Microsoft.Windows.AppNotifications.AppNotificationBuilder()
+                    .AddText(title)
+                    .AddText(body)
+                    .BuildNotification();
+                    
+                Microsoft.Windows.AppNotifications.AppNotificationManager.Default.Show(notification);
+                SendResponse(requestId, true);
+            }
+            catch (Exception ex) 
+            { 
+                Logger.LogException(ex, "Notification");
+                SendErrorResponse(requestId, $"Notification failed: {ex.Message}"); 
+            }
+        }
+
+        private async Task HandlePickFolder(string requestId)
+        {
+            try
+            {
+                var picker = new FolderPicker();
+                picker.FileTypeFilter.Add("*");
+                
+                // Required for WinUI 3 Desktop apps
+                var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+                WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
+
+                var folder = await picker.PickSingleFolderAsync();
+                if (folder != null)
+                {
+                    SendResponse(requestId, folder.Path);
+                }
+                else
+                {
+                    SendResponse(requestId, null); // User cancelled
+                }
+            }
+            catch (Exception ex) { SendErrorResponse(requestId, $"Folder picker failed: {ex.Message}"); }
+        }
+
+        private async Task HandlePickFile(string requestId)
+        {
+            try
+            {
+                var picker = new FileOpenPicker();
+                picker.FileTypeFilter.Add("*");
+
+                var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+                WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
+
+                var file = await picker.PickSingleFileAsync();
+                if (file != null)
+                {
+                    SendResponse(requestId, file.Path);
+                }
+                else
+                {
+                    SendResponse(requestId, null); // User cancelled
+                }
+            }
+            catch (Exception ex) { SendErrorResponse(requestId, $"File picker failed: {ex.Message}"); }
         }
         #endregion
 
