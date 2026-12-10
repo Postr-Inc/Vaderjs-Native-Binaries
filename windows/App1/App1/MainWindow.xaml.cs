@@ -1,38 +1,61 @@
+
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Windowing;
 using Microsoft.Web.WebView2.Core;
+using Microsoft.Data.Sqlite;
+using System.Runtime.InteropServices.WindowsRuntime;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
+using System.Threading;
 using System.Runtime.InteropServices;
-using Windows.Security.Credentials;
+using System.Security.Cryptography;
+using System.Security.Principal;
+
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage.Pickers;
+using Windows.Graphics;
 using Windows.System;
-using Windows.ApplicationModel;
 
 namespace App1
 {
-    // ==================== Logger ====================
     public static class Logger
     {
-        private static readonly string LogFilePath = Path.Combine(AppContext.BaseDirectory, "app.log");
-        private static readonly object _lock = new object();
+        private static readonly string LogDirectory =
+            Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Vader"
+            );
+
+        private static readonly string LogFilePath =
+            Path.Combine(LogDirectory, "app.log");
+
+        private static readonly object LockObject = new();
 
         public static void Log(string message)
         {
+             string line = $"[{DateTime.Now:HH:mm:ss}] {message}";
+
+    Debug.WriteLine(line);
+    Console.WriteLine(line);
             try
             {
-                string line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}";
-                lock (_lock)
+                Directory.CreateDirectory(LogDirectory);
+
+                lock (LockObject)
                 {
-                    File.AppendAllText(LogFilePath, line + Environment.NewLine);
+                    File.AppendAllText(
+                        LogFilePath,
+                        $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}{Environment.NewLine}"
+                    );
+                      
                 }
             }
             catch { }
@@ -40,710 +63,1643 @@ namespace App1
 
         public static void LogException(Exception ex, string context = "")
         {
-            Log($"ERROR in {context}: {ex.Message}\n{ex.StackTrace}");
+            Log($"ERROR [{context}]: {ex}");
         }
     }
 
-    // ==================== AutoSecureStorage ====================
-    public static class AutoSecureStorage
+    public sealed partial class MainWindow : Window
     {
-        private static readonly string _storagePath;
-        private static readonly object _fileLock = new object();
-        private static byte[]? _deviceKey = null;
-        private static byte[]? _encryptionKey = null;
+        private const string AppName = "Vader";
+        private const string AppVersion = "1.0.0";
+        private const string AppId = "com.vader.app";
 
-        static AutoSecureStorage()
+        private readonly string _dataDirectory;
+        private readonly string _configDirectory;
+        private readonly string _cacheDirectory;
+
+        private readonly HttpClient _httpClient = new()
         {
-            _storagePath = Path.Combine(AppContext.BaseDirectory, "secure", "auto_vault.dat");
-            Directory.CreateDirectory(Path.GetDirectoryName(_storagePath)!);
-            
-            InitializeDeviceKey();
-            
-            if (_deviceKey != null)
+            Timeout = TimeSpan.FromSeconds(30)
+        };
+
+        private readonly Dictionary<int, FileSystemWatcher> _watchers = new();
+        private readonly Dictionary<int, Process> _processes = new();
+        private readonly Dictionary<int, SqliteConnection> _databases = new();
+
+        private readonly Dictionary<string, JsonElement> _memoryStore = new();
+
+        private readonly object _watcherLock = new();
+        private readonly object _processLock = new();
+        private readonly object _databaseLock = new();
+
+        private int _watcherSequence;
+        private int _processSequence;
+        private int _databaseSequence;
+
+        private bool _isFullscreen;
+
+        private string WebViewUrl =>
+            new Uri(
+                Path.Combine(
+                    AppContext.BaseDirectory,
+                    "Web",
+                    "index.html"
+                )
+            ).AbsoluteUri;
+        // ============================================================
+        // CLEANUP
+        // ============================================================
+
+        private void MainWindow_Closed(
+            object sender,
+            WindowEventArgs args
+        )
+        {
+            lock (_watcherLock)
             {
-                _encryptionKey = DeriveEncryptionKey(_deviceKey);
+                foreach (var watcher in _watchers.Values)
+                {
+                    watcher.EnableRaisingEvents = false;
+                    watcher.Dispose();
+                }
+
+                _watchers.Clear();
+            }
+
+            lock (_processLock)
+            {
+                foreach (var process in _processes.Values)
+                {
+                    try
+                    {
+                        if (!process.HasExited)
+                            process.Kill(true);
+                    }
+                    catch { }
+
+                    process.Dispose();
+                }
+
+                _processes.Clear();
+            }
+
+            lock (_databaseLock)
+            {
+                foreach (var database in _databases.Values)
+                {
+                    try
+                    {
+                        database.Close();
+                        database.Dispose();
+                    }
+                    catch { }
+                }
+
+                _databases.Clear();
+            }
+
+            _httpClient.Dispose();
+
+            Logger.Log("Vader Native closed.");
+        }
+        public MainWindow()
+        {
+            InitializeComponent();
+            Closed += MainWindow_Closed;
+            Title = "Vader";
+            ExtendsContentIntoTitleBar = true;
+
+            string localAppData =
+                Environment.GetFolderPath(
+                    Environment.SpecialFolder.LocalApplicationData
+                );
+
+            _dataDirectory = Path.Combine(localAppData, AppName, "Data");
+            _configDirectory = Path.Combine(localAppData, AppName, "Config");
+            _cacheDirectory = Path.Combine(
+                Environment.GetFolderPath(
+                    Environment.SpecialFolder.LocalApplicationData
+                ),
+                AppName,
+                "Cache"
+            );
+
+            Directory.CreateDirectory(_dataDirectory);
+            Directory.CreateDirectory(_configDirectory);
+            Directory.CreateDirectory(_cacheDirectory);
+
+            Logger.Log("Vader Native started.");
+
+            MyWebView.Source = new Uri(WebViewUrl);
+
+            InitializeWebView();
+        }
+
+        // ============================================================
+        // WEBVIEW INITIALIZATION
+        // ============================================================
+
+        
+private async void InitializeWebView()
+{
+    Logger.Log("InitializeWebView ENTERED");
+
+    try
+    {
+        Logger.Log("Calling EnsureCoreWebView2Async...");
+
+         Logger.Log("Starting WebView2 initialization...");
+
+await MyWebView.EnsureCoreWebView2Async()
+    .AsTask()
+    .WaitAsync(TimeSpan.FromSeconds(30));
+
+Logger.Log("WebView2 initialization successful.");
+
+        Logger.Log("EnsureCoreWebView2Async completed.");
+
+        var core = MyWebView.CoreWebView2;
+
+        core.Settings.IsWebMessageEnabled = true;
+        core.Settings.AreDefaultScriptDialogsEnabled = true;
+
+        core.WebMessageReceived += OnWebMessageReceived;
+
+        Logger.Log($"WebView source: {core.Source}");
+        Logger.Log("WebView2 initialized.");
+
+        Logger.Log("Calling Native.RunTestsAsync...");
+
+        await Native.RunTestsAsync(MyWebView);
+
+        Logger.Log("Native tests completed.");
+    }
+    catch (Exception ex)
+    {
+        Logger.LogException(ex, "InitializeWebView");
+    }
+}
+
+
+        private async void OnWebMessageReceived(
+            object? sender,
+            CoreWebView2WebMessageReceivedEventArgs args
+        )
+        {
+            string requestId = "";
+
+            try
+            {
+                using JsonDocument document =
+                    JsonDocument.Parse(args.WebMessageAsJson);
+
+                JsonElement request = document.RootElement;
+
+                if (request.ValueKind != JsonValueKind.Object)
+                    throw new NativeException(
+                        "INVALID_REQUEST",
+                        "Request must be a JSON object."
+                    );
+
+                requestId = GetString(request, "id");
+
+                string command = GetString(request, "command");
+
+                if (string.IsNullOrWhiteSpace(command))
+                    throw new NativeException(
+                        "INVALID_COMMAND",
+                        "A command string is required."
+                    );
+
+                JsonElement nativeArgs =
+                    request.TryGetProperty("args", out var suppliedArgs) &&
+                    suppliedArgs.ValueKind == JsonValueKind.Object
+                        ? suppliedArgs
+                        : default;
+
+                object? data = await DispatchNative(command, nativeArgs);
+
+                SendSuccess(requestId, data);
+            }
+            catch (NativeException ex)
+            {
+                SendError(requestId, ex.Code, ex.Message);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogException(ex, "NativeDispatcher");
+
+                SendError(
+                    requestId,
+                    "NATIVE_ERROR",
+                    ex.Message
+                );
             }
         }
 
-        private static void InitializeDeviceKey()
+        // ============================================================
+        // JSON HELPERS
+        // ============================================================
+
+        private sealed class NativeException : Exception
+        {
+            public string Code { get; }
+
+            public NativeException(string code, string message)
+                : base(message)
+            {
+                Code = code;
+            }
+        }
+
+        private static string GetString(
+            JsonElement element,
+            string name,
+            string fallback = ""
+        )
+        {
+            if (!element.TryGetProperty(name, out var value))
+                return fallback;
+
+            return value.ValueKind == JsonValueKind.String
+                ? value.GetString() ?? fallback
+                : fallback;
+        }
+
+        private static bool GetBool(
+            JsonElement element,
+            string name,
+            bool fallback = false
+        )
+        {
+            if (!element.TryGetProperty(name, out var value))
+                return fallback;
+
+            return value.ValueKind == JsonValueKind.True ||
+                   (value.ValueKind != JsonValueKind.False && fallback);
+        }
+
+        private static int GetInt(
+            JsonElement element,
+            string name,
+            int fallback = 0
+        )
+        {
+            return element.TryGetProperty(name, out var value) &&
+                   value.TryGetInt32(out int result)
+                ? result
+                : fallback;
+        }
+
+        private static JsonElement GetValue(
+            JsonElement element,
+            string name
+        )
+        {
+            return element.TryGetProperty(name, out var value)
+                ? value.Clone()
+                : default;
+        }
+
+        private static object? JsonValue(JsonElement value)
+        {
+            if (value.ValueKind == JsonValueKind.Undefined)
+                return null;
+
+            return value;
+        }
+
+        private static string GetJsonText(JsonElement value)
+        {
+            if (value.ValueKind == JsonValueKind.String)
+                return value.GetString() ?? "";
+
+            if (value.ValueKind == JsonValueKind.Undefined)
+                return "";
+
+            return value.GetRawText();
+        }
+
+        private static void RequirePath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                throw new NativeException(
+                    "INVALID_ARGUMENT",
+                    "A path is required."
+                );
+        }
+
+        private static void RequireFile(string path)
+        {
+            RequirePath(path);
+
+            if (!File.Exists(path))
+                throw new NativeException(
+                    "FILE_NOT_FOUND",
+                    "File does not exist."
+                );
+        }
+
+        // ============================================================
+        // RESPONSE PROTOCOL
+        // ============================================================
+
+        private void SendSuccess(string id, object? data)
+        {
+            SendMessage(new
+            {
+                id,
+                ok = true,
+                data
+            });
+        }
+
+        private void SendError(
+            string id,
+            string code,
+            string message
+        )
+        {
+            SendMessage(new
+            {
+                id,
+                ok = false,
+                error = new
+                {
+                    code,
+                    message
+                }
+            });
+        }
+
+        private void SendMessage(object message)
         {
             try
             {
-                if (TryGetCredentialManagerKey(out var key))
-                {
-                    _deviceKey = key;
+                if (MyWebView?.CoreWebView2 == null)
                     return;
+
+                string json = JsonSerializer.Serialize(message);
+
+                MyWebView.CoreWebView2.PostWebMessageAsJson(json);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogException(ex, "SendMessage");
+            }
+        }
+
+        private void EmitEvent(string name, object? payload)
+        {
+            SendMessage(new
+            {
+                type = "native.event",
+                name,
+                payload
+            });
+        }
+
+        // ============================================================
+        // DISPATCHER
+        // ============================================================
+
+        private async Task<object?> DispatchNative(
+            string command,
+            JsonElement args
+        )
+        {
+            switch (command)
+            {
+                // ----------------------------------------------------
+                // FILESYSTEM
+                // ----------------------------------------------------
+
+                case "fs.readFile":
+                    {
+                        string path = GetString(args, "path");
+                        RequireFile(path);
+
+                        string content = await File.ReadAllTextAsync(path);
+
+                        return new { content };
+                    }
+
+                case "fs.writeFile":
+                    {
+                        string path = GetString(args, "path");
+                        RequirePath(path);
+
+                        JsonElement value = GetValue(args, "data");
+                        string content = GetJsonText(value);
+
+                        string? directory = Path.GetDirectoryName(path);
+
+                        if (!string.IsNullOrEmpty(directory))
+                            Directory.CreateDirectory(directory);
+
+                        await File.WriteAllTextAsync(path, content);
+
+                        return true;
+                    }
+
+                case "fs.exists":
+                    {
+                        string path = GetString(args, "path");
+                        RequirePath(path);
+
+                        return new
+                        {
+                            exists = File.Exists(path) || Directory.Exists(path)
+                        };
+                    }
+
+                case "fs.listDir":
+                    {
+                        string path = GetString(args, "path", ".");
+                        RequirePath(path);
+
+                        if (!Directory.Exists(path))
+                            throw new NativeException(
+                                "DIRECTORY_NOT_FOUND",
+                                "Directory does not exist."
+                            );
+
+                        var entries = Directory
+                            .EnumerateFileSystemEntries(path)
+                            .Select(entry =>
+                            {
+                                bool isDirectory = Directory.Exists(entry);
+
+                                return new
+                                {
+                                    name = Path.GetFileName(entry),
+                                    path = entry,
+                                    isDir = isDirectory,
+                                    isFile = File.Exists(entry)
+                                };
+                            })
+                            .ToArray();
+
+                        return new { entries };
+                    }
+
+                case "fs.mkdir":
+                    {
+                        string path = GetString(args, "path");
+                        RequirePath(path);
+
+                        Directory.CreateDirectory(path);
+
+                        return true;
+                    }
+
+                case "fs.remove":
+                    {
+                        string path = GetString(args, "path");
+                        RequirePath(path);
+
+                        bool recursive = GetBool(args, "recursive");
+
+                        if (Directory.Exists(path))
+                            Directory.Delete(path, recursive);
+                        else if (File.Exists(path))
+                            File.Delete(path);
+                        else
+                            throw new NativeException(
+                                "FILE_NOT_FOUND",
+                                "Path does not exist."
+                            );
+
+                        return true;
+                    }
+
+                case "fs.rename":
+                    {
+                        string from = GetString(args, "from");
+                        string to = GetString(args, "to");
+
+                        RequirePath(from);
+                        RequirePath(to);
+
+                        if (Directory.Exists(from))
+                            Directory.Move(from, to);
+                        else
+                            File.Move(from, to);
+
+                        return true;
+                    }
+
+                case "fs.copy":
+                    {
+                        string from = GetString(args, "from");
+                        string to = GetString(args, "to");
+
+                        RequirePath(from);
+                        RequirePath(to);
+
+                        bool recursive = GetBool(args, "recursive");
+
+                        if (Directory.Exists(from))
+                        {
+                            CopyDirectory(from, to, recursive);
+                        }
+                        else
+                        {
+                            File.Copy(from, to, true);
+                        }
+
+                        return true;
+                    }
+
+                case "fs.stat":
+                    {
+                        string path = GetString(args, "path");
+                        RequirePath(path);
+
+                        bool exists =
+                            File.Exists(path) || Directory.Exists(path);
+
+                        if (!exists)
+                            return new
+                            {
+                                exists = false,
+                                isDir = false,
+                                isFile = false
+                            };
+
+                        bool isDirectory = Directory.Exists(path);
+                        bool isFile = File.Exists(path);
+
+                        var result = new Dictionary<string, object?>
+                        {
+                            ["exists"] = true,
+                            ["isDir"] = isDirectory,
+                            ["isFile"] = isFile
+                        };
+
+                        if (isFile)
+                            result["size"] = new FileInfo(path).Length;
+
+                        result["mtime"] =
+                            new DateTimeOffset(
+                                File.GetLastWriteTimeUtc(path)
+                            ).ToUnixTimeSeconds();
+
+                        return result;
+                    }
+
+                case "fs.watch":
+                    return WatchDirectory(args);
+
+                case "fs.unwatch":
+                    return UnwatchDirectory(args);
+
+                // ----------------------------------------------------
+                // PATHS
+                // ----------------------------------------------------
+
+                case "paths.appData":
+                    return EnsureAndReturn(_dataDirectory);
+
+                case "paths.appConfig":
+                    return EnsureAndReturn(_configDirectory);
+
+                case "paths.appCache":
+                    return EnsureAndReturn(_cacheDirectory);
+
+                case "paths.temp":
+                    return Path.GetTempPath();
+
+                case "paths.home":
+                    return Environment.GetFolderPath(
+                        Environment.SpecialFolder.UserProfile
+                    );
+
+                case "paths.cwd":
+                    return Environment.CurrentDirectory;
+
+                // ----------------------------------------------------
+                // HTTP
+                // ----------------------------------------------------
+
+                case "http.request":
+                    return await HttpRequest(args);
+
+                // ----------------------------------------------------
+                // DIALOGS
+                // ----------------------------------------------------
+
+                case "dialog.openFile":
+                    return await OpenFileDialog(args);
+
+                case "dialog.saveFile":
+                    return await SaveFileDialog(args);
+
+                case "dialog.message":
+                    await ShowMessageDialog(args);
+                    return true;
+
+                // ----------------------------------------------------
+                // CLIPBOARD
+                // ----------------------------------------------------
+
+                case "clipboard.readText":
+                    {
+                        var content = Clipboard.GetContent();
+
+                        string text = content.Contains(StandardDataFormats.Text)
+                            ? await content.GetTextAsync()
+                            : "";
+
+                        return new { text };
+                    }
+
+                case "clipboard.writeText":
+                    {
+                        string text = GetString(args, "text");
+
+                        var package = new DataPackage();
+                        package.SetText(text);
+
+                        Clipboard.SetContent(package);
+
+                        return true;
+                    }
+
+                // ----------------------------------------------------
+                // NOTIFICATIONS
+                // ----------------------------------------------------
+
+                case "notification.show":
+                    return ShowNotification(args);
+
+                // ----------------------------------------------------
+                // PROCESSES
+                // ----------------------------------------------------
+
+                case "process.exec":
+                    return await ProcessExec(args);
+
+                case "process.spawn":
+                    return ProcessSpawn(args);
+
+                case "process.kill":
+                    return ProcessKill(args);
+
+                // ----------------------------------------------------
+                // SHELL
+                // ----------------------------------------------------
+
+                case "shell.openExternal":
+                    {
+                        string url = GetString(args, "url");
+
+                        if (string.IsNullOrWhiteSpace(url))
+                            throw new NativeException(
+                                "INVALID_ARGUMENT",
+                                "Missing URL."
+                            );
+
+                        await Launcher.LaunchUriAsync(new Uri(url));
+
+                        return true;
+                    }
+
+                case "shell.showInFolder":
+                    {
+                        string path = GetString(args, "path");
+                        RequirePath(path);
+
+                        if (!File.Exists(path) && !Directory.Exists(path))
+                            throw new NativeException(
+                                "FILE_NOT_FOUND",
+                                "Path does not exist."
+                            );
+
+                        string explorerPath = File.Exists(path)
+                            ? $"/select,\"{path}\""
+                            : $"\"{path}\"";
+
+                        Process.Start(
+                            new ProcessStartInfo("explorer.exe", explorerPath)
+                            {
+                                UseShellExecute = true
+                            }
+                        );
+
+                        return true;
+                    }
+
+                // ----------------------------------------------------
+                // SQLITE
+                // ----------------------------------------------------
+
+                case "db.open":
+                    return OpenDatabase(args);
+
+                case "db.exec":
+                    return ExecuteDatabase(args);
+
+                case "db.close":
+                    return CloseDatabase(args);
+
+                // ----------------------------------------------------
+                // STORE
+                // ----------------------------------------------------
+
+                case "store.get":
+                    return StoreGet(args);
+
+                case "store.set":
+                    return StoreSet(args);
+
+                // ----------------------------------------------------
+                // SYSTEM
+                // ----------------------------------------------------
+
+                case "system.platform":
+                    return "windows";
+
+                case "system.arch":
+                    return RuntimeInformation.ProcessArchitecture switch
+                    {
+                        Architecture.X64 => "x64",
+                        Architecture.X86 => "x86",
+                        Architecture.Arm64 => "arm64",
+                        _ => "unknown"
+                    };
+
+                case "system.hostname":
+                    return Environment.MachineName;
+
+                case "system.username":
+                    return Environment.UserName;
+
+                case "system.version":
+                    return AppVersion;
+
+                case "system.appId":
+                    return AppId;
+
+                // ----------------------------------------------------
+                // WINDOW
+                // ----------------------------------------------------
+
+                case "window.minimize":
+                    GetOverlappedPresenter()?.Minimize();
+                    return true;
+
+                case "window.maximize":
+                    GetOverlappedPresenter()?.Maximize();
+                    return true;
+
+                case "window.unmaximize":
+                    GetOverlappedPresenter()?.Restore();
+                    return true;
+
+                case "window.fullscreen":
+                    SetFullscreen(GetBool(args, "value", true));
+                    return true;
+
+                case "window.close":
+                    Close();
+                    return true;
+
+                case "window.center":
+                    CenterWindow();
+                    return true;
+
+                case "window.setTitle":
+                    {
+                        string title = GetString(args, "title");
+
+                        Title = title;
+                        AppWindow.Title = title;
+
+                        return true;
+                    }
+
+                case "window.setSize":
+                    {
+                        int width = GetInt(args, "w", 1280);
+                        int height = GetInt(args, "h", 720);
+
+                        if (width <= 0 || height <= 0)
+                            throw new NativeException(
+                                "INVALID_ARGUMENT",
+                                "Window dimensions must be positive."
+                            );
+
+                        AppWindow.Resize(new SizeInt32(width, height));
+
+                        return true;
+                    }
+
+                case "window.alwaysOnTop":
+                    {
+                        var presenter = GetOverlappedPresenter();
+
+                        if (presenter != null)
+                            presenter.IsAlwaysOnTop =
+                                GetBool(args, "value", true);
+
+                        return true;
+                    }
+
+                case "window.resizable":
+                    {
+                        var presenter = GetOverlappedPresenter();
+
+                        if (presenter != null)
+                            presenter.IsResizable =
+                                GetBool(args, "value", true);
+
+                        return true;
+                    }
+
+                case "window.minSize":
+                    throw new NativeException(
+                        "NOT_IMPLEMENTED",
+                        "Minimum window size is not yet implemented on this Windows backend."
+                    );
+
+                // ----------------------------------------------------
+                // EVENTS
+                // ----------------------------------------------------
+
+                case "events.emit":
+                    {
+                        string name = GetString(args, "name");
+
+                        if (string.IsNullOrWhiteSpace(name))
+                            throw new NativeException(
+                                "INVALID_ARGUMENT",
+                                "Event name is required."
+                            );
+
+                        EmitEvent(name, JsonValue(GetValue(args, "payload")));
+
+                        return true;
+                    }
+
+                default:
+                    throw new NativeException(
+                        "NOT_IMPLEMENTED",
+                        $"Unsupported native command: {command}"
+                    );
+            }
+        }
+
+        // ============================================================
+        // FILESYSTEM HELPERS
+        // ============================================================
+
+        private static string EnsureAndReturn(string path)
+        {
+            Directory.CreateDirectory(path);
+            return path;
+        }
+
+        private static void CopyDirectory(
+            string source,
+            string destination,
+            bool recursive
+        )
+        {
+            var directory = new DirectoryInfo(source);
+
+            if (!directory.Exists)
+                throw new DirectoryNotFoundException(source);
+
+            Directory.CreateDirectory(destination);
+
+            foreach (FileInfo file in directory.GetFiles())
+            {
+                string target = Path.Combine(
+                    destination,
+                    file.Name
+                );
+
+                file.CopyTo(target, true);
+            }
+
+            if (!recursive)
+                return;
+
+            foreach (DirectoryInfo subdirectory in directory.GetDirectories())
+            {
+                CopyDirectory(
+                    subdirectory.FullName,
+                    Path.Combine(destination, subdirectory.Name),
+                    true
+                );
+            }
+        }
+
+        // ============================================================
+        // FILE WATCHERS
+        // ============================================================
+
+        private object WatchDirectory(JsonElement args)
+        {
+            string path = GetString(args, "path");
+            RequirePath(path);
+
+            if (!Directory.Exists(path) && !File.Exists(path))
+                throw new NativeException(
+                    "PATH_NOT_FOUND",
+                    "Path does not exist."
+                );
+
+            bool isFile = File.Exists(path);
+
+            string watchPath = isFile
+                ? Path.GetDirectoryName(path)!
+                : path;
+
+            var watcher = new FileSystemWatcher(watchPath)
+            {
+                IncludeSubdirectories = !isFile,
+                NotifyFilter =
+                    NotifyFilters.FileName |
+                    NotifyFilters.DirectoryName |
+                    NotifyFilters.LastWrite |
+                    NotifyFilters.Size
+            };
+
+            int id = Interlocked.Increment(ref _watcherSequence);
+
+            watcher.Created += (_, e) =>
+                EmitFileChange(e.FullPath, "", "created");
+
+            watcher.Deleted += (_, e) =>
+                EmitFileChange(e.FullPath, "", "deleted");
+
+            watcher.Changed += (_, e) =>
+                EmitFileChange(e.FullPath, "", "changed");
+
+            watcher.Renamed += (_, e) =>
+                EmitFileChange(e.FullPath, e.OldFullPath, "renamed");
+
+            watcher.EnableRaisingEvents = true;
+
+            lock (_watcherLock)
+                _watchers[id] = watcher;
+
+            return new { id };
+        }
+
+        private void EmitFileChange(
+            string path,
+            string other,
+            string kind
+        )
+        {
+            EmitEvent("fs.change", new
+            {
+                path,
+                other,
+                kind
+            });
+        }
+
+        private object UnwatchDirectory(JsonElement args)
+        {
+            int id = GetInt(args, "id");
+
+            lock (_watcherLock)
+            {
+                if (!_watchers.TryGetValue(id, out var watcher))
+                    throw new NativeException(
+                        "NOT_FOUND",
+                        "Unknown watcher ID."
+                    );
+
+                watcher.EnableRaisingEvents = false;
+                watcher.Dispose();
+
+                _watchers.Remove(id);
+            }
+
+            return true;
+        }
+
+        // ============================================================
+        // HTTP
+        // ============================================================
+
+        private async Task<object> HttpRequest(JsonElement args)
+        {
+            string url = GetString(args, "url");
+
+            if (string.IsNullOrWhiteSpace(url))
+                throw new NativeException(
+                    "INVALID_ARGUMENT",
+                    "Missing URL."
+                );
+
+            string method = GetString(args, "method", "GET");
+
+            using var request = new HttpRequestMessage(
+                new HttpMethod(method),
+                url
+            );
+
+            if (args.TryGetProperty("headers", out var headers) &&
+                headers.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var header in headers.EnumerateObject())
+                {
+                    string value = GetJsonText(header.Value);
+
+                    if (!request.Headers.TryAddWithoutValidation(
+                        header.Name,
+                        value
+                    ))
+                    {
+                        request.Content ??= new StringContent("");
+
+                        request.Content.Headers.TryAddWithoutValidation(
+                            header.Name,
+                            value
+                        );
+                    }
+                }
+            }
+
+            if (args.TryGetProperty("body", out var body) &&
+                body.ValueKind != JsonValueKind.Null)
+            {
+                string content = GetJsonText(body);
+
+                string contentType = GetString(
+                    args,
+                    "contentType",
+                    "application/json"
+                );
+
+                request.Content = new StringContent(
+                    content,
+                    Encoding.UTF8,
+                    contentType
+                );
+            }
+
+            using var response = await _httpClient.SendAsync(
+                request,
+                HttpCompletionOption.ResponseContentRead
+            );
+
+            string responseBody =
+                await response.Content.ReadAsStringAsync();
+
+            var responseHeaders =
+                new Dictionary<string, string>(
+                    StringComparer.OrdinalIgnoreCase
+                );
+
+            foreach (var header in response.Headers)
+                responseHeaders[header.Key] =
+                    string.Join(", ", header.Value);
+
+            foreach (var header in response.Content.Headers)
+                responseHeaders[header.Key] =
+                    string.Join(", ", header.Value);
+
+            return new
+            {
+                status = (int)response.StatusCode,
+                body = responseBody,
+                headers = responseHeaders
+            };
+        }
+
+        // ============================================================
+        // DIALOGS
+        // ============================================================
+
+        private async Task<object?> OpenFileDialog(JsonElement args)
+        {
+            var picker = new FileOpenPicker();
+
+            picker.FileTypeFilter.Add("*");
+
+            WinRT.Interop.InitializeWithWindow.Initialize(
+                picker,
+                WinRT.Interop.WindowNative.GetWindowHandle(this)
+            );
+
+            var file = await picker.PickSingleFileAsync();
+
+            return new
+            {
+                path = file?.Path
+            };
+        }
+
+        private async Task<object?> SaveFileDialog(JsonElement args)
+        {
+            var picker = new FileSavePicker();
+
+            picker.SuggestedStartLocation =
+                Windows.Storage.Pickers.PickerLocationId.DocumentsLibrary;
+
+            picker.FileTypeChoices.Add(
+                "All files",
+                new List<string> { "." }
+            );
+
+            picker.SuggestedFileName =
+                GetString(args, "fileName", "untitled");
+
+            WinRT.Interop.InitializeWithWindow.Initialize(
+                picker,
+                WinRT.Interop.WindowNative.GetWindowHandle(this)
+            );
+
+            var file = await picker.PickSaveFileAsync();
+
+            return new
+            {
+                path = file?.Path
+            };
+        }
+
+        private async Task ShowMessageDialog(JsonElement args)
+        {
+            var dialog = new ContentDialog
+            {
+                Title = GetString(args, "title", AppName),
+                Content = GetString(args, "message"),
+                CloseButtonText = "OK",
+                XamlRoot = (Content as FrameworkElement)?.XamlRoot
+            };
+
+            await dialog.ShowAsync();
+        }
+
+        // ============================================================
+        // NOTIFICATIONS
+        // ============================================================
+
+       private object ShowNotification(JsonElement args)
+{
+    string title = GetString(args, "title", AppName);
+    string body = GetString(args, "body");
+
+    try
+    {
+        var notification = new Microsoft.Windows.AppNotifications.AppNotification(
+            $"<toast><visual><binding template=\"ToastGeneric\">" +
+            $"<text>{System.Security.SecurityElement.Escape(title)}</text>" +
+            $"<text>{System.Security.SecurityElement.Escape(body)}</text>" +
+            "</binding></visual></toast>"
+        );
+
+        Microsoft.Windows.AppNotifications
+            .AppNotificationManager.Default
+            .Show(notification);
+
+        return true;
+    }
+    catch (Exception ex)
+    {
+        Logger.LogException(ex, "Notification");
+
+        throw new NativeException(
+            "NOTIFICATION_FAILED",
+            ex.Message
+        );
+    }
+}
+
+        // ============================================================
+        // PROCESSES
+        // ============================================================
+
+        private static ProcessStartInfo CreateProcessStartInfo(
+            JsonElement args,
+            bool redirect
+        )
+        {
+            string command = GetString(args, "cmd");
+
+            if (string.IsNullOrWhiteSpace(command))
+                throw new NativeException(
+                    "INVALID_ARGUMENT",
+                    "Missing command."
+                );
+
+            var info = new ProcessStartInfo
+            {
+                FileName = command,
+                UseShellExecute = false,
+                RedirectStandardOutput = redirect,
+                RedirectStandardError = redirect,
+                CreateNoWindow = true
+            };
+
+            if (args.TryGetProperty("args", out var arguments) &&
+                arguments.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var argument in arguments.EnumerateArray())
+                {
+                    if (argument.ValueKind != JsonValueKind.String)
+                        throw new NativeException(
+                            "INVALID_ARGUMENT",
+                            "Process arguments must be strings."
+                        );
+
+                    info.ArgumentList.Add(argument.GetString() ?? "");
+                }
+            }
+
+            string cwd = GetString(args, "cwd");
+
+            if (!string.IsNullOrWhiteSpace(cwd))
+                info.WorkingDirectory = cwd;
+
+            return info;
+        }
+
+        private async Task<object> ProcessExec(JsonElement args)
+        {
+            var info = CreateProcessStartInfo(args, true);
+
+            using var process = new Process
+            {
+                StartInfo = info
+            };
+
+            process.Start();
+
+            Task<string> stdoutTask =
+                process.StandardOutput.ReadToEndAsync();
+
+            Task<string> stderrTask =
+                process.StandardError.ReadToEndAsync();
+
+            await process.WaitForExitAsync();
+
+            return new
+            {
+                exitCode = process.ExitCode,
+                stdout = await stdoutTask,
+                stderr = await stderrTask
+            };
+        }
+
+        private object ProcessSpawn(JsonElement args)
+        {
+            var info = CreateProcessStartInfo(args, false);
+
+            var process = new Process
+            {
+                StartInfo = info,
+                EnableRaisingEvents = true
+            };
+
+            if (!process.Start())
+                throw new NativeException(
+                    "PROCESS_START_FAILED",
+                    "Unable to start process."
+                );
+
+            int id = Interlocked.Increment(ref _processSequence);
+
+            lock (_processLock)
+                _processes[id] = process;
+
+            process.Exited += (_, _) =>
+            {
+                int exitCode = -1;
+
+                try
+                {
+                    exitCode = process.ExitCode;
+                }
+                catch { }
+
+                EmitEvent("process.exit", new
+                {
+                    id,
+                    code = exitCode,
+                    signaled = false
+                });
+
+                lock (_processLock)
+                    _processes.Remove(id);
+
+                process.Dispose();
+            };
+
+            return new
+            {
+                id,
+                pid = process.Id
+            };
+        }
+
+        private object ProcessKill(JsonElement args)
+        {
+            int id = GetInt(args, "id");
+
+            lock (_processLock)
+            {
+                if (!_processes.TryGetValue(id, out var process))
+                    throw new NativeException(
+                        "NOT_FOUND",
+                        "Unknown process ID."
+                    );
+
+                process.Kill(true);
+            }
+
+            return true;
+        }
+
+        // ============================================================
+        // SQLITE
+        // ============================================================
+
+        private object OpenDatabase(JsonElement args)
+        {
+            string path = GetString(args, "path");
+
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                Directory.CreateDirectory(_dataDirectory);
+
+                path = Path.Combine(
+                    _dataDirectory,
+                    "app.db"
+                );
+            }
+
+            string? directory = Path.GetDirectoryName(path);
+
+            if (!string.IsNullOrWhiteSpace(directory))
+                Directory.CreateDirectory(directory);
+
+            var connection = new SqliteConnection(
+                new SqliteConnectionStringBuilder
+                {
+                    DataSource = path
+                }.ToString()
+            );
+
+            connection.Open();
+
+            int id = Interlocked.Increment(ref _databaseSequence);
+
+            lock (_databaseLock)
+                _databases[id] = connection;
+
+            return new { id };
+        }
+
+        private object ExecuteDatabase(JsonElement args)
+        {
+            int id = GetInt(args, "id");
+            string sql = GetString(args, "sql");
+
+            if (string.IsNullOrWhiteSpace(sql))
+                throw new NativeException(
+                    "INVALID_ARGUMENT",
+                    "SQL statement is required."
+                );
+
+            SqliteConnection connection;
+
+            lock (_databaseLock)
+            {
+                if (!_databases.TryGetValue(id, out connection!))
+                    throw new NativeException(
+                        "NOT_FOUND",
+                        "Unknown database ID."
+                    );
+            }
+
+            using var command = connection.CreateCommand();
+
+            command.CommandText = sql;
+
+            if (args.TryGetProperty("params", out var parameters) &&
+                parameters.ValueKind == JsonValueKind.Array)
+            {
+                int index = 0;
+
+                foreach (var parameter in parameters.EnumerateArray())
+                {
+                    var sqlParameter = command.CreateParameter();
+
+                    sqlParameter.ParameterName = $"${index++}";
+
+                    sqlParameter.Value = parameter.ValueKind switch
+                    {
+                        JsonValueKind.Null => DBNull.Value,
+                        JsonValueKind.String => parameter.GetString()!,
+                        JsonValueKind.True => 1,
+                        JsonValueKind.False => 0,
+                        JsonValueKind.Number when parameter.TryGetInt64(out long integer) => integer,
+                        JsonValueKind.Number => parameter.GetDouble(),
+                        _ => parameter.GetRawText()
+                    };
+
+                    command.Parameters.Add(sqlParameter);
+                }
+            }
+
+            var rows = new List<Dictionary<string, object?>>();
+
+            using var reader = command.ExecuteReader();
+
+            while (reader.Read())
+            {
+                var row = new Dictionary<string, object?>();
+
+                for (int column = 0; column < reader.FieldCount; column++)
+                {
+                    object value = reader.GetValue(column);
+
+                    if (value is byte[] bytes)
+                        value = Convert.ToBase64String(bytes);
+
+                    row[reader.GetName(column)] =
+                        value == DBNull.Value ? null : value;
                 }
 
-                string deviceId = GetDeviceId();
-                using var sha = SHA256.Create();
-                _deviceKey = sha.ComputeHash(Encoding.UTF8.GetBytes($"VaderJS-DeviceKey-{deviceId}"));
-                
-                StoreInCredentialManager(_deviceKey);
+                rows.Add(row);
+            }
+
+            int changes = command.ExecuteNonQuery();
+
+            using var idCommand = connection.CreateCommand();
+            idCommand.CommandText = "SELECT last_insert_rowid();";
+
+            long lastInsertId = Convert.ToInt64(idCommand.ExecuteScalar());
+
+            return new
+            {
+                rows,
+                lastInsertId,
+                changes
+            };
+        }
+
+        private object CloseDatabase(JsonElement args)
+        {
+            int id = GetInt(args, "id");
+
+            lock (_databaseLock)
+            {
+                if (!_databases.TryGetValue(id, out var connection))
+                    throw new NativeException(
+                        "NOT_FOUND",
+                        "Unknown database ID."
+                    );
+
+                connection.Close();
+                connection.Dispose();
+
+                _databases.Remove(id);
+            }
+
+            return true;
+        }
+
+        // ============================================================
+        // STORE
+        // ============================================================
+
+        private string StorePath =>
+            Path.Combine(_configDirectory, "store.json");
+
+        private Dictionary<string, JsonElement> ReadStore()
+        {
+            try
+            {
+                if (!File.Exists(StorePath))
+                    return new();
+
+                string contents = File.ReadAllText(StorePath);
+
+                return JsonSerializer.Deserialize<
+                    Dictionary<string, JsonElement>
+                >(contents) ?? new();
             }
             catch
             {
-                using var sha = SHA256.Create();
-                _deviceKey = sha.ComputeHash(Encoding.UTF8.GetBytes("VaderJS-Fallback-Key"));
+                return new();
             }
         }
 
-        private static string GetDeviceId()
+        private object StoreGet(JsonElement args)
         {
-            var identifiers = new List<string>
-            {
-                Environment.MachineName,
-                Environment.UserName,
-                Environment.OSVersion.VersionString,
-                GetMachineGuid()
-            };
-            
-            string combined = string.Join("-", identifiers);
-            using var sha = SHA256.Create();
-            byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(combined));
-            return Convert.ToBase64String(hash);
-        }
+            string key = GetString(args, "key");
 
-        private static string GetMachineGuid()
-        {
-            try
-            {
-                if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-                {
-                    string path = @"SOFTWARE\Microsoft\Cryptography";
-                    string name = "MachineGuid";
-                    
-                    using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(path);
-                    return key?.GetValue(name)?.ToString() ?? "default-guid";
-                }
-                return "non-windows-guid";
-            }
-            catch { return "error-guid"; }
-        }
-
-        private static bool TryGetCredentialManagerKey(out byte[] key)
-        {
-            key = null;
-            try
-            {
-                var vault = new PasswordVault();
-                var creds = vault.FindAllByResource("VaderJS_DeviceKey");
-                if (creds.Count > 0)
-                {
-                    var cred = vault.Retrieve("VaderJS_DeviceKey", "device_key");
-                    key = Convert.FromBase64String(cred.Password);
-                    return true;
-                }
-            }
-            catch { }
-            return false;
-        }
-
-        private static void StoreInCredentialManager(byte[] key)
-        {
-            try
-            {
-                var vault = new PasswordVault();
-                var cred = new PasswordCredential(
-                    "VaderJS_DeviceKey",
-                    "device_key",
-                    Convert.ToBase64String(key)
+            if (string.IsNullOrWhiteSpace(key))
+                throw new NativeException(
+                    "INVALID_ARGUMENT",
+                    "Missing key."
                 );
-                vault.Add(cred);
-            }
-            catch { }
-        }
 
-        public static string Encrypt(string plaintext)
-        {
-            if (_encryptionKey == null) throw new InvalidOperationException("Encryption key not initialized");
-            
-            using var aes = Aes.Create();
-            aes.Key = _encryptionKey;
-            aes.GenerateIV();
+            var store = ReadStore();
 
-            using var encryptor = aes.CreateEncryptor();
-            using var ms = new MemoryStream();
-            
-            ms.Write(aes.IV);
-            
-            using (var cs = new CryptoStream(ms, encryptor, CryptoStreamMode.Write))
-            using (var sw = new StreamWriter(cs))
+            return new
             {
-                sw.Write(plaintext);
-            }
-
-            return Convert.ToBase64String(ms.ToArray());
+                value = store.TryGetValue(key, out var value)
+                    ? value
+                    : (JsonElement?)null
+            };
         }
 
-        public static string Decrypt(string ciphertext)
+        private object StoreSet(JsonElement args)
         {
-            if (_encryptionKey == null) throw new InvalidOperationException("Encryption key not initialized");
-            
-            byte[] data = Convert.FromBase64String(ciphertext);
-            
-            using var aes = Aes.Create();
-            aes.Key = _encryptionKey;
-            
-            byte[] iv = new byte[aes.IV.Length];
-            Array.Copy(data, 0, iv, 0, iv.Length);
-            aes.IV = iv;
+            string key = GetString(args, "key");
 
-            using var decryptor = aes.CreateDecryptor();
-            using var ms = new MemoryStream(data, iv.Length, data.Length - iv.Length);
-            using var cs = new CryptoStream(ms, decryptor, CryptoStreamMode.Read);
-            using var sr = new StreamReader(cs);
-            
-            return sr.ReadToEnd();
+            if (string.IsNullOrWhiteSpace(key))
+                throw new NativeException(
+                    "INVALID_ARGUMENT",
+                    "Missing key."
+                );
+
+            Directory.CreateDirectory(_configDirectory);
+
+            var store = ReadStore();
+
+            JsonElement value = GetValue(args, "value");
+
+            store[key] = value.ValueKind == JsonValueKind.Undefined
+                ? JsonDocument.Parse("null").RootElement.Clone()
+                : value;
+
+            string temporary = StorePath + ".tmp";
+
+            File.WriteAllText(
+                temporary,
+                JsonSerializer.Serialize(store)
+            );
+
+            File.Move(temporary, StorePath, true);
+
+            return true;
         }
 
-        private static byte[] DeriveEncryptionKey(byte[] deviceKey)
+        // ============================================================
+        // WINDOW OPERATIONS
+        // ============================================================
+
+        private OverlappedPresenter? GetOverlappedPresenter()
         {
-            byte[] salt = Encoding.UTF8.GetBytes("VaderJS-Encryption-Salt");
-            using var pbkdf2 = new Rfc2898DeriveBytes(deviceKey, salt, 10000, HashAlgorithmName.SHA256);
-            return pbkdf2.GetBytes(32);
+            return AppWindow.Presenter as OverlappedPresenter;
         }
 
-        public static void Set(string key, string value)
+        private void CenterWindow()
         {
-            lock (_fileLock)
+            var displayArea = DisplayArea.GetFromWindowId(
+                AppWindow.Id,
+                DisplayAreaFallback.Nearest
+            );
+
+            if (displayArea == null)
+                return;
+
+            var workArea = displayArea.WorkArea;
+            var size = AppWindow.Size;
+
+            AppWindow.Move(new PointInt32(
+                workArea.X + (workArea.Width - size.Width) / 2,
+                workArea.Y + (workArea.Height - size.Height) / 2
+            ));
+        }
+
+        private void SetFullscreen(bool enabled)
+        {
+            if (enabled == _isFullscreen)
+                return;
+
+            if (enabled)
             {
-                var store = LoadStore();
-                store[key] = Encrypt(value);
-                SaveStore(store);
+                AppWindow.SetPresenter(
+                    AppWindowPresenterKind.FullScreen
+                );
+
+                _isFullscreen = true;
+            }
+            else
+            {
+                AppWindow.SetPresenter(
+                    AppWindowPresenterKind.Overlapped
+                );
+
+                _isFullscreen = false;
             }
         }
 
-        public static string? Get(string key)
-        {
-            lock (_fileLock)
-            {
-                var store = LoadStore();
-                if (store.TryGetValue(key, out string encrypted))
-                {
-                    try { return Decrypt(encrypted); }
-                    catch (CryptographicException) { return null; }
-                }
-                return null;
-            }
-        }
+        // ============================================================
+        // CLEANUP
+        // ============================================================
 
-        public static bool Delete(string key)
-        {
-            lock (_fileLock)
-            {
-                var store = LoadStore();
-                bool removed = store.Remove(key);
-                if (removed) SaveStore(store);
-                return removed;
-            }
-        }
-
-        public static void Clear()
-        {
-            lock (_fileLock) { SaveStore(new Dictionary<string, string>()); }
-        }
-
-        public static Dictionary<string, string> GetAll()
-        {
-            lock (_fileLock)
-            {
-                var store = LoadStore();
-                var result = new Dictionary<string, string>();
-                foreach (var kvp in store)
-                {
-                    try { result[kvp.Key] = Decrypt(kvp.Value); }
-                    catch { }
-                }
-                return result;
-            }
-        }
-
-        private static Dictionary<string, string> LoadStore()
-        {
-            if (!File.Exists(_storagePath)) return new Dictionary<string, string>();
-            try
-            {
-                string json = File.ReadAllText(_storagePath);
-                return JsonSerializer.Deserialize<Dictionary<string, string>>(json) ?? new Dictionary<string, string>();
-            }
-            catch { return new Dictionary<string, string>(); }
-        }
-
-        private static void SaveStore(Dictionary<string, string> store)
-        {
-            string json = JsonSerializer.Serialize(store, new JsonSerializerOptions { WriteIndented = false });
-            File.WriteAllText(_storagePath, json);
-        }
-
-        public static bool IsAvailable() => _deviceKey != null;
-    }
-
-    // ==================== Main Window ====================
-    public sealed partial class MainWindow : Window
-    {
-        private readonly string _allowedBaseDirectory = AppContext.BaseDirectory;
-        private readonly string _allowedDataDirectory;
-        private readonly HttpClient _httpClient = new();
-        private string WebViewUrl = $"file:///{Path.Combine(AppContext.BaseDirectory, "Web", "index.html").Replace("\\", "/")}";
-        private Dictionary<string, object> _memoryStore = new();
-
-        public MainWindow()
-        {
-            this.InitializeComponent();
-            this.Title = "VaderJS Social";
-            this.ExtendsContentIntoTitleBar = true;
-
-            _allowedDataDirectory = Path.Combine(_allowedBaseDirectory, "WebData");
-            Directory.CreateDirectory(_allowedDataDirectory);
-
-            Logger.Log("=== VaderJS Social Started ===");
-            Logger.Log($"AutoSecure Available: {AutoSecureStorage.IsAvailable()}");
-
-            MyWebView.Source = new Uri(WebViewUrl);
-            InitializeWebView();
-        } 
-
-        private async void InitializeWebView()
-        {
-            try
-            {
-                await MyWebView.EnsureCoreWebView2Async();
-                MyWebView.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
-                MyWebView.CoreWebView2.Settings.IsWebMessageEnabled = true;
-                
-                // Allow native file dialogs and notifications
-                MyWebView.CoreWebView2.Settings.AreDefaultScriptDialogsEnabled = true;
-                
-                Logger.Log("WebView2 initialized and ready for messages");
-            }
-            catch (Exception ex)
-            {
-                Logger.LogException(ex, "InitializeWebView");
-            }
-        }
-
-        private async void OnWebMessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs args)
-        {
-            string requestId = "";
-            try
-            {
-                string jsonString = args.WebMessageAsJson;
-                using var doc = JsonDocument.Parse(jsonString);
-                var root = doc.RootElement;
-
-                if (!root.TryGetProperty("command", out var commandElement) ||
-                    !root.TryGetProperty("id", out var idElement))
-                {
-                    return;
-                }
-
-                string command = commandElement.GetString() ?? "";
-                requestId = idElement.GetString() ?? "";
-
-                switch (command)
-                {
-                    // File System
-                    case "writeFile": await HandleWriteFile(requestId, root); break;
-                    case "readFile": await HandleReadFile(requestId, root); break;
-                    case "deleteFile": await HandleDeleteFile(requestId, root); break;
-                    case "listDir": await HandleListDir(requestId, root); break;
-                    
-                    // System & Window
-                    case "setWindowSize": HandleSetWindowSize(requestId, root); break;
-                    case "minimizeWindow": this.AppWindow.Minimize(); SendResponse(requestId, true); break;
-                    case "maximizeWindow": 
-                        var presenter = this.AppWindow.Presenter as Microsoft.UI.Windowing.OverlappedPresenter;
-                        if (presenter?.State == Microsoft.UI.Windowing.OverlappedPresenterState.Maximized) presenter.Restore();
-                        else presenter?.Maximize();
-                        SendResponse(requestId, true); 
-                        break;
-                    case "centerWindow":
-                        var displayArea = Microsoft.UI.Windowing.DisplayArea.GetFromWindowId(this.AppWindow.Id, Microsoft.UI.Windowing.DisplayAreaFallback.Nearest);
-                        if (displayArea != null) {
-                            var workArea = displayArea.WorkArea;
-                            this.AppWindow.Move(new Windows.Graphics.PointInt32(
-                                (workArea.Width - this.AppWindow.Size.Width) / 2,
-                                (workArea.Height - this.AppWindow.Size.Height) / 2));
-                        }
-                        SendResponse(requestId, true);
-                        break;
-                    case "getPlatform": SendResponse(requestId, "windows"); break;
-                    case "getTheme": 
-                        var isDark = (this.Content as FrameworkElement)?.ActualTheme == ElementTheme.Dark;
-                        SendResponse(requestId, isDark ? "dark" : "light"); 
-                        break;
-
-                    // OS Integration
-                    case "openExternal": HandleOpenExternal(requestId, root); break;
-                    case "showInFolder": HandleShowInFolder(requestId, root); break;
-                    case "clipboardWrite": HandleClipboardWrite(requestId, root); break;
-                    case "clipboardRead": await HandleClipboardRead(requestId); break;
-                    case "notify": HandleNotification(requestId, root); break;
-                    
-                    // Native Dialogs
-                    case "pickFolder": await HandlePickFolder(requestId); break;
-                    case "pickFile": await HandlePickFile(requestId); break;
-
-                    // Networking & Storage
-                    case "http": await HandleHttpRequest(requestId, root); break;
-                    case "memory": HandleMemoryCommands(requestId, root); break;
-                    case "secureStore": await HandleSecureStoreCommands(requestId, root); break;
-                    
-                    case "ping": SendResponse(requestId, "pong"); break;
-                    default: SendErrorResponse(requestId, $"Unknown command: {command}"); break;
-                }
-            }
-            catch (Exception ex)
-            {
-                Logger.LogException(ex, "OnWebMessageReceived");
-                SendErrorResponse(requestId, $"Internal error: {ex.Message}");
-            }
-        }
-
-        #region File Commands
-        private async Task HandleWriteFile(string requestId, JsonElement root)
-        {
-            try
-            {
-                if (!root.TryGetProperty("path", out var pathElement) || !root.TryGetProperty("content", out var contentElement))
-                {
-                    SendErrorResponse(requestId, "Missing path or content");
-                    return;
-                }
-
-                string requestedPath = Path.GetFileName(pathElement.GetString() ?? "");
-                string content = contentElement.GetString() ?? "";
-
-                if (string.IsNullOrWhiteSpace(requestedPath) || requestedPath.Contains("..") || requestedPath.Contains("~"))
-                {
-                    SendErrorResponse(requestId, "Path invalid or not allowed");
-                    return;
-                }
-
-                string safePath = Path.Combine(_allowedDataDirectory, requestedPath);
-                Directory.CreateDirectory(Path.GetDirectoryName(safePath) ?? _allowedDataDirectory);
-
-                await File.WriteAllTextAsync(safePath, content);
-                SendResponse(requestId, true);
-            }
-            catch (Exception ex) { SendErrorResponse(requestId, $"Write failed: {ex.Message}"); }
-        }
-
-        private async Task HandleReadFile(string requestId, JsonElement root)
-        {
-            try
-            {
-                if (!root.TryGetProperty("path", out var pathElement)) { SendErrorResponse(requestId, "Missing path"); return; }
-
-                string requestedPath = Path.GetFileName(pathElement.GetString() ?? "");
-                string safePath = Path.Combine(_allowedDataDirectory, requestedPath);
-
-                if (!File.Exists(safePath)) { SendResponse(requestId, "FILE_NOT_FOUND"); return; }
-
-                string content = await File.ReadAllTextAsync(safePath);
-                SendResponse(requestId, content);
-            }
-            catch (Exception ex) { SendErrorResponse(requestId, $"Read failed: {ex.Message}"); }
-        }
-
-        private async Task HandleDeleteFile(string requestId, JsonElement root)
-        {
-            try
-            {
-                if (!root.TryGetProperty("path", out var pathElement)) { SendErrorResponse(requestId, "Missing path"); return; }
-
-                string requestedPath = Path.GetFileName(pathElement.GetString() ?? "");
-                string safePath = Path.Combine(_allowedDataDirectory, requestedPath);
-
-                if (File.Exists(safePath)) { File.Delete(safePath); SendResponse(requestId, true); }
-                else SendResponse(requestId, false);
-            }
-            catch (Exception ex) { SendErrorResponse(requestId, $"Delete failed: {ex.Message}"); }
-        }
-
-        private async Task HandleListDir(string requestId, JsonElement root)
-        {
-            try
-            {
-                string requestedPath = root.TryGetProperty("path", out var pathElement) ? Path.GetFileName(pathElement.GetString() ?? "") : "";
-                string safePath = Path.Combine(_allowedDataDirectory, requestedPath);
-
-                if (!Directory.Exists(safePath)) { SendResponse(requestId, Array.Empty<string>()); return; }
-
-                var files = Directory.GetFiles(safePath).Select(Path.GetFileName).ToArray();
-                SendResponse(requestId, files);
-            }
-            catch (Exception ex) { SendErrorResponse(requestId, $"List failed: {ex.Message}"); }
-        }
-        #endregion
-
-        #region Memory Commands
-        private void HandleMemoryCommands(string requestId, JsonElement root)
-        {
-            try
-            {
-                string subcommand = root.GetProperty("subcommand").GetString() ?? "";
-                switch (subcommand)
-                {
-                    case "set":
-                        _memoryStore[root.GetProperty("key").GetString() ?? ""] = root.GetProperty("value").GetRawText();
-                        SendResponse(requestId, true); break;
-                    case "get":
-                        _memoryStore.TryGetValue(root.GetProperty("key").GetString() ?? "", out var value);
-                        SendResponse(requestId, value); break;
-                    case "delete":
-                        _memoryStore.Remove(root.GetProperty("key").GetString() ?? "");
-                        SendResponse(requestId, true); break;
-                    case "clear":
-                        _memoryStore.Clear(); SendResponse(requestId, true); break;
-                    default: SendErrorResponse(requestId, $"Unknown memory command: {subcommand}"); break;
-                }
-            }
-            catch (Exception ex) { SendErrorResponse(requestId, $"Memory command failed: {ex.Message}"); }
-        }
-        #endregion
-
-        #region SecureStore Commands
-        private async Task HandleSecureStoreCommands(string requestId, JsonElement root)
-        {
-            try
-            {
-                if (!AutoSecureStorage.IsAvailable())
-                {
-                    SendErrorResponse(requestId, "Secure storage not available on this device");
-                    return;
-                }
-
-                string subcommand = root.GetProperty("subcommand").GetString() ?? "";
-                switch (subcommand)
-                {
-                    case "set":
-                        {
-                            string key = root.GetProperty("key").GetString() ?? "";
-                            // 🟢 Use GetRawText to preserve string vs number types
-                            string rawValue = root.GetProperty("value").GetRawText(); 
-                            AutoSecureStorage.Set(key, rawValue);
-                            SendResponse(requestId, true);
-                            break;
-                        }
-                    case "get":
-                        {
-                            string key = root.GetProperty("key").GetString() ?? "";
-                            string? value = AutoSecureStorage.Get(key);
-                            SendResponse(requestId, value); 
-                            break;
-                        }
-                    case "delete":
-                        SendResponse(requestId, AutoSecureStorage.Delete(root.GetProperty("key").GetString() ?? "")); break;
-                    case "clear":
-                        AutoSecureStorage.Clear(); SendResponse(requestId, true); break;
-                    case "getAll":
-                        SendResponse(requestId, AutoSecureStorage.GetAll()); break;
-                    case "isAvailable":
-                        SendResponse(requestId, AutoSecureStorage.IsAvailable()); break;
-                    default:
-                        SendErrorResponse(requestId, $"Unknown secureStore command: {subcommand}"); break;
-                }
-            }
-            catch (Exception ex)
-            {
-                Logger.LogException(ex, "SecureStoreCommands");
-                SendErrorResponse(requestId, $"Secure storage error: {ex.Message}");
-            }
-        }
-        #endregion
-
-        #region HTTP Requests
-        private async Task HandleHttpRequest(string requestId, JsonElement root)
-        {
-            try
-            {
-                string url = root.GetProperty("url").GetString()!;
-                string method = root.GetProperty("method").GetString() ?? "GET";
-
-                var req = new HttpRequestMessage(new HttpMethod(method), url);
-
-                if (root.TryGetProperty("headers", out var headers))
-                    foreach (var h in headers.EnumerateObject())
-                        req.Headers.TryAddWithoutValidation(h.Name, h.Value.GetString());
-
-                if (root.TryGetProperty("body", out var body))
-                    req.Content = new StringContent(body.GetRawText(), Encoding.UTF8, "application/json");
-
-                var res = await _httpClient.SendAsync(req);
-                string content = await res.Content.ReadAsStringAsync();
-
-                SendResponse(requestId, new { status = (int)res.StatusCode, body = content });
-            }
-            catch (Exception ex) { SendErrorResponse(requestId, $"HTTP request failed: {ex.Message}"); }
-        }
-        #endregion
-
-        #region Window & System Commands
-        private void HandleSetWindowSize(string requestId, JsonElement root)
-        {
-            try
-            {
-                int width = root.GetProperty("width").GetInt32();
-                int height = root.GetProperty("height").GetInt32();
-                this.AppWindow.Resize(new Windows.Graphics.SizeInt32(width, height));
-                SendResponse(requestId, true);
-            }
-            catch (Exception ex) { SendErrorResponse(requestId, $"Failed to resize window: {ex.Message}"); }
-        }
-
-        private void HandleOpenExternal(string requestId, JsonElement root)
-        {
-            try
-            {
-                string? url = root.TryGetProperty("url", out var urlElement) ? urlElement.GetString() : null;
-                if (!string.IsNullOrEmpty(url))
-                {
-                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true });
-                    SendResponse(requestId, true);
-                }
-                else SendErrorResponse(requestId, "URL is null or empty");
-            }
-            catch (Exception ex) { SendErrorResponse(requestId, $"Failed to open URL: {ex.Message}"); }
-        }
-
-        private void HandleShowInFolder(string requestId, JsonElement root)
-        {
-            try
-            {
-                string? path = root.TryGetProperty("path", out var pathElement) ? pathElement.GetString() : null;
-                if (!string.IsNullOrEmpty(path) && File.Exists(path))
-                {
-                    System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{path}\"");
-                    SendResponse(requestId, true);
-                }
-                else SendErrorResponse(requestId, "Path is null, empty, or doesn't exist");
-            }
-            catch (Exception ex) { SendErrorResponse(requestId, $"Failed to show in folder: {ex.Message}"); }
-        }
-        #endregion
-
-        #region New Native Integrations (Clipboard, Notifications, Dialogs)
-        private void HandleClipboardWrite(string requestId, JsonElement root)
-        {
-            try
-            {
-                string text = root.GetProperty("text").GetString() ?? "";
-                var dataPackage = new DataPackage();
-                dataPackage.SetText(text);
-                Clipboard.SetContent(dataPackage);
-                SendResponse(requestId, true);
-            }
-            catch (Exception ex) { SendErrorResponse(requestId, $"Clipboard write failed: {ex.Message}"); }
-        }
-
-        private async Task HandleClipboardRead(string requestId)
-        {
-            try
-            {
-                var dataPackageView = Clipboard.GetContent();
-                if (dataPackageView.Contains(StandardDataFormats.Text))
-                {
-                    string text = await dataPackageView.GetTextAsync();
-                    SendResponse(requestId, text);
-                }
-                else SendResponse(requestId, "");
-            }
-            catch (Exception ex) { SendErrorResponse(requestId, $"Clipboard read failed: {ex.Message}"); }
-        }
-
-        private void HandleNotification(string requestId, JsonElement root)
-        {
-            try
-            {
-                string title = root.TryGetProperty("title", out var t) ? t.GetString() ?? "Notification" : "Notification";
-                string body = root.TryGetProperty("body", out var b) ? b.GetString() ?? "" : "";
-                
-                // Using standard Windows toast notification via App SDK
-                var notification = new Microsoft.Windows.AppNotifications.AppNotificationBuilder()
-                    .AddText(title)
-                    .AddText(body)
-                    .BuildNotification();
-                    
-                Microsoft.Windows.AppNotifications.AppNotificationManager.Default.Show(notification);
-                SendResponse(requestId, true);
-            }
-            catch (Exception ex) 
-            { 
-                Logger.LogException(ex, "Notification");
-                SendErrorResponse(requestId, $"Notification failed: {ex.Message}"); 
-            }
-        }
-
-        private async Task HandlePickFolder(string requestId)
-        {
-            try
-            {
-                var picker = new FolderPicker();
-                picker.FileTypeFilter.Add("*");
-                
-                // Required for WinUI 3 Desktop apps
-                var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-                WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
-
-                var folder = await picker.PickSingleFolderAsync();
-                if (folder != null)
-                {
-                    SendResponse(requestId, folder.Path);
-                }
-                else
-                {
-                    SendResponse(requestId, null); // User cancelled
-                }
-            }
-            catch (Exception ex) { SendErrorResponse(requestId, $"Folder picker failed: {ex.Message}"); }
-        }
-
-        private async Task HandlePickFile(string requestId)
-        {
-            try
-            {
-                var picker = new FileOpenPicker();
-                picker.FileTypeFilter.Add("*");
-
-                var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-                WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
-
-                var file = await picker.PickSingleFileAsync();
-                if (file != null)
-                {
-                    SendResponse(requestId, file.Path);
-                }
-                else
-                {
-                    SendResponse(requestId, null); // User cancelled
-                }
-            }
-            catch (Exception ex) { SendErrorResponse(requestId, $"File picker failed: {ex.Message}"); }
-        }
-        #endregion
-
-        private void SendResponse(string id, object payload)
-        {
-            try
-            {
-                var response = new { id = id, data = payload };
-                string jsonResponse = JsonSerializer.Serialize(response);
-                MyWebView?.CoreWebView2?.PostWebMessageAsJson(jsonResponse);
-            }
-            catch (Exception ex) { Logger.LogException(ex, "SendResponse"); }
-        }
-
-        private void SendErrorResponse(string id, string error)
-        {
-            try
-            {
-                var response = new { id = id, error = error };
-                string jsonResponse = JsonSerializer.Serialize(response);
-                MyWebView?.CoreWebView2?.PostWebMessageAsJson(jsonResponse);
-            }
-            catch (Exception ex) { Logger.LogException(ex, "SendErrorResponse"); }
-        }
     }
 }
