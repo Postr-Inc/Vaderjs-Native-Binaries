@@ -18,7 +18,7 @@ xcodegen generate --spec project.yml
 xcodebuild -project Vader.xcodeproj -scheme Vader -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO build
 ```
 
-GitHub Actions runs this simulator build on hosted macOS runners for pushes to main, ios/** branches, pull requests, and manual workflow dispatches.
+GitHub Actions is configured for manual workflow dispatch only so development pushes do not consume hosted macOS runner minutes. Run the iOS Build and Test workflow from the Actions tab when a milestone is ready.
 
 ## Loading an application
 
@@ -41,6 +41,6 @@ The WebView receives a `window.nativeCall(command, args)` function. It sends `{ 
 - `paths.appData`, `paths.appConfig`, `paths.appCache`, `paths.temp`, `paths.home`, `paths.cwd`
 - `fs.exists`, `fs.listDir`, `fs.mkdir`, `fs.readFile`, `fs.writeFile`, `fs.remove`, `fs.rename`, `fs.copy`, `fs.stat`
 
-Filesystem operations are confined to the iOS app container. Relative paths resolve from the Vader application-support directory. iOS does not permit arbitrary child-process execution, so desktop process commands will need an explicit unsupported response.
+Filesystem operations are confined to the iOS app container. Relative paths resolve from the Vader application-support directory. The dispatcher resolves symbolic links before checking the container boundary so a symlink cannot be used to escape the sandbox. iOS does not permit arbitrary child-process execution, so desktop process commands will need an explicit unsupported response.
 
 This is an early runtime scaffold, not feature parity with the Windows, Linux, or Android runtimes.
