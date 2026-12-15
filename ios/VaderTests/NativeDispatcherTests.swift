@@ -58,7 +58,7 @@ final class NativeDispatcherTests: XCTestCase {
         let appData = try XCTUnwrap(
             try dispatcher.dispatch(command: "paths.appData", args: [:]) as? String
         )
-        let linkName = "vader-sandbox-link-\\(UUID().uuidString)"
+        let linkName = "vader-sandbox-link-" + UUID().uuidString
         let linkURL = URL(fileURLWithPath: appData).appendingPathComponent(linkName)
 
         try FileManager.default.createSymbolicLink(
@@ -70,7 +70,7 @@ final class NativeDispatcherTests: XCTestCase {
         XCTAssertThrowsError(
             try dispatcher.dispatch(
                 command: "fs.exists",
-                args: ["path": "\\(linkName)/passwd"]
+                args: ["path": linkName + "/passwd"]
             )
         ) { error in
             XCTAssertEqual((error as? VaderNativeError)?.code, "PATH_OUTSIDE_SANDBOX")
