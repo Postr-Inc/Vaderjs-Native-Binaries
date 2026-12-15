@@ -49,6 +49,31 @@ final class NativeDispatcherTests: XCTestCase {
                 command: "fs.exists",
                 args: ["path": "/etc/passwd"]
             )
+        ) { error in
+            XCTAssertEqual((error as? VaderNativeError)?.code, "PATH_OUTSIDE_SANDBOX")
+        }
+    }
+
+    func testFilesystemRejectsSymlinkEscapingAppContainer() throws {
+        let appData = try XCTUnwrap(
+            try dispatcher.dispatch(command: "paths.appData", args: [:]) as? String
         )
+        let linkName = "vader-sandbox-link-\\(UUID().uuidString)"
+        let linkURL = URL(fileURLWithPath: appData).appendingPathComponent(linkName)
+
+        try FileManager.default.createSymbolicLink(
+            at: linkURL,
+            withDestinationURL: URL(fileURLWithPath: "/etc", isDirectory: true)
+        )
+        defer { try? FileManager.default.removeItem(at: linkURL) }
+
+        XCTAssertThrowsError(
+            try dispatcher.dispatch(
+                command: "fs.exists",
+                args: ["path": "\\(linkName)/passwd"]
+            )
+        ) { error in
+            XCTAssertEqual((error as? VaderNativeError)?.code, "PATH_OUTSIDE_SANDBOX")
+        }
     }
 }
