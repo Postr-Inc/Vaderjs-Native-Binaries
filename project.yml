@@ -34,3 +34,12 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.postrinc.vader.tests
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "5.0"
+
+schemes:
+  Vader:
+    build:
+      targets:
+        Vader: all
+    test:
+      targets:
+        - VaderTests
