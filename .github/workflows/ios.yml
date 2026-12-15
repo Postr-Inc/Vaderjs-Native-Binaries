@@ -1,11 +1,8 @@
 name: iOS Build and Test
 
+# Deliberately manual: avoid consuming macOS minutes on every push.
+# Run from Actions > iOS Build and Test > Run workflow when a milestone is ready.
 on:
-  push:
-    branches:
-      - main
-      - "ios/**"
-  pull_request:
   workflow_dispatch:
 
 permissions:
