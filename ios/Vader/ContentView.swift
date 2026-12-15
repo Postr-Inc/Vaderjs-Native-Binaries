@@ -30,7 +30,9 @@ private struct VaderWebView: UIViewRepresentable {
         configuration.userContentController = contentController
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.isInspectable = true
+        if #available(iOS 16.4, *) {
+            webView.isInspectable = true
+        }
         webView.loadHTMLString(Self.startPage, baseURL: nil)
         return webView
     }
