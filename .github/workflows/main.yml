@@ -1,3 +1,4 @@
+
 name: Vader Native Release Pipeline
 
 on:
@@ -33,14 +34,14 @@ jobs:
             VERSION="$GITHUB_REF_NAME"
           else
             if [ ! -f VERSION ]; then
-              echo "VERSION file is missing!"
+              echo "::error::VERSION file is missing!"
               exit 1
             fi
 
             BASE_VERSION=$(tr -d '[:space:]' < VERSION)
 
             if [[ ! "$BASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "Invalid VERSION file: $BASE_VERSION"
+              echo "::error::Invalid VERSION file: $BASE_VERSION"
               exit 1
             fi
 
@@ -48,7 +49,7 @@ jobs:
           fi
 
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid release version: $VERSION"
+            echo "::error::Invalid release version: $VERSION"
             exit 1
           fi
 
@@ -64,38 +65,49 @@ jobs:
           echo "Version: $VERSION"
           echo "Prerelease: $PRERELEASE"
 
-      # Install ZIP utility
+      # Install packaging dependencies
       - name: Install Packaging Dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y zip
 
-      # Package platform folders
+      # Package all native platform templates
       - name: Package Platform Folders
         shell: bash
         run: |
+          set -euo pipefail
+
           mkdir -p dist
 
-          for folder in android linux windows; do
-            if [ -d "$folder" ]; then
-              echo "Packaging $folder..."
+          PLATFORMS=(android linux windows ios)
 
-              zip -r "dist/${folder}.zip" "$folder" \
-                -x "*/.git/*" \
-                   "*/node_modules/*" \
-                   "*/.gradle/*" \
-                   "*/build/.cache/*" \
-                   "*/.DS_Store" \
-                   "*/Thumbs.db"
-            else
-              echo "Warning: $folder directory not found."
+          for platform in "${PLATFORMS[@]}"; do
+            if [ ! -d "$platform" ]; then
+              echo "::error::Platform directory '$platform' not found!"
+              exit 1
             fi
+
+            echo "Packaging $platform..."
+
+            zip -r "dist/${platform}.zip" "$platform" \
+              -x "*/.git/*" \
+                 "*/node_modules/*" \
+                 "*/.gradle/*" \
+                 "*/build/*" \
+                 "*/DerivedData/*" \
+                 "*/.DS_Store" \
+                 "*/Thumbs.db"
           done
 
-          if [ -z "$(find dist -name '*.zip' -print -quit)" ]; then
-            echo "No platform folders were packaged!"
-            exit 1
-          fi
+          echo "Generated platform archives:"
+          ls -lh dist/*.zip
+
+          for platform in "${PLATFORMS[@]}"; do
+            if [ ! -s "dist/${platform}.zip" ]; then
+              echo "::error::Archive ${platform}.zip is missing or empty!"
+              exit 1
+            fi
+          done
 
       # Generate release metadata
       - name: Generate Release Notes
@@ -118,6 +130,13 @@ jobs:
           - Date: $(git log -1 --format='%cI')
           - Repository: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY
 
+          ## Available Platforms
+
+          - Android
+          - Linux
+          - Windows
+          - iOS
+
           ## Commit Message
 
           $(git log -1 --format='%B')
@@ -133,9 +152,15 @@ jobs:
 
       # Generate checksums
       - name: Generate SHA256 Checksums
+        shell: bash
         run: |
+          set -euo pipefail
+
           cd dist
-          sha256sum *.zip > SHA256SUMS.txt
+          sha256sum android.zip linux.zip windows.zip ios.zip > SHA256SUMS.txt
+
+          echo "Generated checksums:"
+          cat SHA256SUMS.txt
 
       # Publish prerelease or stable release
       - name: Publish GitHub Release
@@ -145,22 +170,37 @@ jobs:
           PRERELEASE: ${{ steps.version.outputs.prerelease }}
         shell: bash
         run: |
+          set -euo pipefail
+
           echo "Publishing Vader Native $VERSION"
+
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "::error::Release $VERSION already exists!"
+            exit 1
+          fi
 
           if [[ "$PRERELEASE" == "true" ]]; then
             gh release create "$VERSION" \
-              dist/* \
+              dist/android.zip \
+              dist/linux.zip \
+              dist/windows.zip \
+              dist/ios.zip \
+              dist/SHA256SUMS.txt \
               --title "Vader Native $VERSION" \
               --notes-file dist/RELEASE-NOTES.md \
               --target "$GITHUB_SHA" \
               --prerelease
           else
             gh release create "$VERSION" \
-              dist/* \
+              dist/android.zip \
+              dist/linux.zip \
+              dist/windows.zip \
+              dist/ios.zip \
+              dist/SHA256SUMS.txt \
               --title "Vader Native $VERSION" \
               --notes-file dist/RELEASE-NOTES.md \
               --target "$GITHUB_SHA" \
               --latest
           fi
 
-          echo "Release published successfully!"
+          echo "Vader Native $VERSION published successfully!"
