@@ -1,0 +1,67 @@
+name: iOS Build and Test
+
+# Deliberately manual: avoid consuming macOS minutes on every push.
+# Run from Actions > iOS Build and Test > Run workflow when a milestone is ready.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and Test iOS Simulator App
+    runs-on: macos-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Check Xcode
+        run: |
+          xcode-select -p
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project.yml
+
+      - name: Select an available iPhone simulator
+        id: simulator
+        run: |
+          SIMULATOR_ID=$(python3 - <<'PY'
+          import json
+          import subprocess
+
+          data = json.loads(subprocess.check_output([
+              "xcrun", "simctl", "list", "devices", "available", "-j"
+          ]))
+          devices = [
+              device
+              for runtime_devices in data["devices"].values()
+              for device in runtime_devices
+              if device["name"].startswith("iPhone")
+          ]
+          if not devices:
+              raise SystemExit("No available iPhone simulator runtime was found.")
+          print(devices[0]["udid"])
+          PY
+          )
+          echo "id=$SIMULATOR_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Build and run unit tests
+        run: |
+          xcodebuild test \
+            -project Vader.xcodeproj \
+            -scheme Vader \
+            -destination "platform=iOS Simulator,id=${{ steps.simulator.outputs.id }}" \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Upload simulator app
+        uses: actions/upload-artifact@v4
+        with:
+          name: vader-ios-simulator
+          path: build/DerivedData/Build/Products/Debug-iphonesimulator/Vader.app
+          if-no-files-found: error

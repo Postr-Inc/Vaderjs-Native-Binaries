@@ -1,0 +1,47 @@
+name: Vader
+options:
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+
+targets:
+  Vader:
+    type: application
+    platform: iOS
+    sources:
+      - path: ios/Vader
+    resources:
+      - path: ios/Vader/Resources/App
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.postrinc.vader
+        PRODUCT_NAME: Vader
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Vader
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+
+  VaderTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: ios/VaderTests
+    dependencies:
+      - target: Vader
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.postrinc.vader.tests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.0"
+
+schemes:
+  Vader:
+    build:
+      targets:
+        Vader: all
+    test:
+      targets:
+        - VaderTests
