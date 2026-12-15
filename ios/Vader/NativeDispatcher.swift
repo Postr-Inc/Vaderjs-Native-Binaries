@@ -135,8 +135,11 @@ final class VaderNativeDispatcher {
             candidate = dataDirectory.appendingPathComponent(path).standardizedFileURL
         }
 
-        let resolvedPath = candidate.path
-        guard resolvedPath == home.path || resolvedPath.hasPrefix(home.path + "/") else {
+        // Resolve existing symbolic links before enforcing the container boundary.
+        // This also resolves symlinked parent directories when the final file does not exist yet.
+        let resolvedHome = home.resolvingSymlinksInPath().standardizedFileURL.path
+        let resolvedPath = candidate.resolvingSymlinksInPath().standardizedFileURL.path
+        guard resolvedPath == resolvedHome || resolvedPath.hasPrefix(resolvedHome + "/") else {
             throw VaderNativeError("PATH_OUTSIDE_SANDBOX", "iOS file access is restricted to the app container.")
         }
         return candidate
