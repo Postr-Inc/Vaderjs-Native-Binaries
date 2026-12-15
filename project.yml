@@ -21,3 +21,16 @@ targets:
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+
+  VaderTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: ios/VaderTests
+    dependencies:
+      - target: Vader
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.postrinc.vader.tests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.0"
