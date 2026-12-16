@@ -1,13 +1,17 @@
-
 import Foundation
 import WebKit
-import UniformTypeIdentifiers
 
 private final class VaderURLSchemeHandler: NSObject, WKURLSchemeHandler {
     private let appDirectory: URL
+    private let rootPath: String
 
     init(appDirectory: URL) {
-        self.appDirectory = appDirectory
+        let resolved = appDirectory
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+
+        self.appDirectory = resolved
+        self.rootPath = resolved.path
     }
 
     func webView(
@@ -15,9 +19,7 @@ private final class VaderURLSchemeHandler: NSObject, WKURLSchemeHandler {
         start urlSchemeTask: WKURLSchemeTask
     ) {
         guard let url = urlSchemeTask.request.url else {
-            urlSchemeTask.didFailWithError(
-                URLError(.badURL)
-            )
+            urlSchemeTask.didFailWithError(URLError(.badURL))
             return
         }
 
@@ -31,21 +33,21 @@ private final class VaderURLSchemeHandler: NSObject, WKURLSchemeHandler {
         let fileURL = appDirectory
             .appendingPathComponent(requestedFile)
             .standardizedFileURL
+            .resolvingSymlinksInPath()
 
-        let rootPath = appDirectory.standardizedFileURL.path
         let filePath = fileURL.path
 
         guard filePath.hasPrefix(rootPath + "/"),
               FileManager.default.fileExists(atPath: filePath),
               let data = try? Data(contentsOf: fileURL) else {
-            urlSchemeTask.didFailWithError(
-                URLError(.fileDoesNotExist)
-            )
+            NSLog("VaderJS scheme: 404 \(url.absoluteString) -> \(filePath)")
+            urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist))
             return
         }
 
-        let mimeType = UTType(filenameExtension: fileURL.pathExtension)?
-            .preferredMIMEType ?? "application/octet-stream"
+        let mimeType = Self.mimeType(for: fileURL.pathExtension)
+
+        NSLog("VaderJS scheme: 200 \(url.absoluteString) [\(mimeType), \(data.count) bytes]")
 
         let response = URLResponse(
             url: url,
@@ -63,7 +65,31 @@ private final class VaderURLSchemeHandler: NSObject, WKURLSchemeHandler {
         _ webView: WKWebView,
         stop urlSchemeTask: WKURLSchemeTask
     ) {
-        // No asynchronous operation to cancel.
+        NSLog("VaderJS scheme: STOPPED \(urlSchemeTask.request.url?.absoluteString ?? "?")")
+    }
+
+    private static func mimeType(for pathExtension: String) -> String {
+        switch pathExtension.lowercased() {
+        case "html", "htm": return "text/html"
+        case "js", "mjs": return "application/javascript"
+        case "css": return "text/css"
+        case "json": return "application/json"
+        case "svg": return "image/svg+xml"
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "gif": return "image/gif"
+        case "webp": return "image/webp"
+        case "ico": return "image/x-icon"
+        case "woff": return "font/woff"
+        case "woff2": return "font/woff2"
+        case "ttf": return "font/ttf"
+        case "otf": return "font/otf"
+        case "wasm": return "application/wasm"
+        case "map": return "application/json"
+        case "txt": return "text/plain"
+        case "xml": return "application/xml"
+        default: return "application/octet-stream"
+        }
     }
 }
 
@@ -117,7 +143,7 @@ enum VaderAppLoader {
         bundle: Bundle = .main
     ) {
         guard let appDirectory = embeddedAppDirectory(in: bundle) else {
-            print("VaderJS: Embedded app directory not found")
+            NSLog("VaderJS: Embedded app directory not found")
             return
         }
 
@@ -131,6 +157,8 @@ enum VaderAppLoader {
             handler,
             forURLScheme: "vader"
         )
+
+        NSLog("VaderJS: Scheme handler configured for vader:// -> \(appDirectory.path)")
     }
 
     static func loadApp(
@@ -138,6 +166,7 @@ enum VaderAppLoader {
         bundle: Bundle = .main
     ) {
         if let devURL = developmentServerURL(in: bundle) {
+            NSLog("VaderJS: Loading dev server \(devURL.absoluteString)")
             webView.load(URLRequest(url: devURL))
             return
         }
@@ -151,9 +180,9 @@ enum VaderAppLoader {
             return
         }
 
-        webView.load(
-            URLRequest(url: URL(string: "vader://app/index.html")!)
-        )
+        let startURL = URL(string: "vader://app/index.html")!
+        NSLog("VaderJS: Loading \(startURL.absoluteString)")
+        webView.load(URLRequest(url: startURL))
     }
 
     private static func showError(
@@ -165,7 +194,7 @@ enum VaderAppLoader {
             """
             <!doctype html>
             <html lang="en">
-            <body style="font: -apple-system-body; padding: 24px">
+            <body style="font: -apple-system-body; padding: 24px; background: #080b12; color: #e6e6e6">
                 <h1>\(title)</h1>
                 <p>\(message)</p>
             </body>
