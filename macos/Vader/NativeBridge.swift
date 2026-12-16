@@ -7,6 +7,7 @@ final class VaderNativeBridge:
     WKScriptMessageHandlerWithReply {
 
     static let javascriptBootstrap = """
+    window.__VADER_NATIVE_PLATFORM__ = "ios"; 
     (() => {
       if (window.nativeCall) return;
 

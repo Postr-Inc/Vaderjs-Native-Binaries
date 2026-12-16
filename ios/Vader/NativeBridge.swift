@@ -4,6 +4,7 @@ import WebKit
 final class VaderNativeBridge: NSObject, WKScriptMessageHandlerWithReply {
     static let javascriptBootstrap = """
     (() => {
+      window.__VADER_NATIVE_PLATFORM__ = "ios"; 
       if (window.nativeCall) return;
       let nextId = 0;
       window.nativeCall = async (command, args = {}) => {
