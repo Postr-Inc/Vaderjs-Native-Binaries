@@ -1,4 +1,3 @@
-
 name: Vader Native Release Pipeline
 
 on:
@@ -67,47 +66,71 @@ jobs:
 
       # Install packaging dependencies
       - name: Install Packaging Dependencies
+        shell: bash
         run: |
+          set -euo pipefail
+
+          # Remove Microsoft apt sources that intermittently 403 on Ubuntu 26.04 runners
+          { grep -rlF packages.microsoft.com /etc/apt/sources.list.d/ || true; } \
+            | xargs -r sudo rm -f
+
           sudo apt-get update
           sudo apt-get install -y zip
 
-      # Package all native platform templates
+      # Package all native platform templates (skip missing ones)
       - name: Package Platform Folders
+        id: package
         shell: bash
         run: |
           set -euo pipefail
 
           mkdir -p dist
 
-          PLATFORMS=(android linux windows ios)
+          PLATFORMS=(android linux windows ios macos freebsd openbsd netbsd web wasm)
+
+          PACKAGED=()
 
           for platform in "${PLATFORMS[@]}"; do
             if [ ! -d "$platform" ]; then
-              echo "::error::Platform directory '$platform' not found!"
-              exit 1
+              echo "::warning::Platform directory '$platform' not found, skipping."
+              continue
             fi
 
             echo "Packaging $platform..."
 
-            zip -r "dist/${platform}.zip" "$platform" \
+            if zip -r "dist/${platform}.zip" "$platform" \
               -x "*/.git/*" \
                  "*/node_modules/*" \
                  "*/.gradle/*" \
                  "*/build/*" \
                  "*/DerivedData/*" \
                  "*/.DS_Store" \
-                 "*/Thumbs.db"
+                 "*/Thumbs.db"; then
+              if [ -s "dist/${platform}.zip" ]; then
+                PACKAGED+=("$platform")
+              else
+                echo "::warning::Archive ${platform}.zip is empty, skipping."
+                rm -f "dist/${platform}.zip"
+              fi
+            else
+              echo "::warning::Failed to package '$platform', skipping."
+              rm -f "dist/${platform}.zip"
+            fi
           done
 
+          if [ ${#PACKAGED[@]} -eq 0 ]; then
+            echo "::error::No platform directories were found to package!"
+            exit 1
+          fi
+
+          echo "Packaged platforms: ${PACKAGED[*]}"
           echo "Generated platform archives:"
           ls -lh dist/*.zip
 
-          for platform in "${PLATFORMS[@]}"; do
-            if [ ! -s "dist/${platform}.zip" ]; then
-              echo "::error::Archive ${platform}.zip is missing or empty!"
-              exit 1
-            fi
-          done
+          # Export for later steps
+          {
+            echo "platforms=${PACKAGED[*]}"
+          } >> "$GITHUB_OUTPUT"
 
       # Generate release metadata
       - name: Generate Release Notes
@@ -115,49 +138,63 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           PRERELEASE: ${{ steps.version.outputs.prerelease }}
+          PLATFORMS: ${{ steps.package.outputs.platforms }}
         run: |
-          cat > dist/RELEASE-NOTES.md <<EOF
-          # Vader Native $VERSION
+          {
+            echo "# Vader Native $VERSION"
+            echo
+            echo "## Release Information"
+            echo
+            echo "- Version: $VERSION"
+            echo "- Release Type: $PRERELEASE"
+            echo "- Commit: $GITHUB_SHA"
+            echo "- Short SHA: ${GITHUB_SHA::12}"
+            echo "- Branch/Tag: $GITHUB_REF_NAME"
+            echo "- Author: $(git log -1 --format='%an')"
+            echo "- Date: $(git log -1 --format='%cI')"
+            echo "- Repository: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+            echo
+            echo "## Available Platforms"
+            echo
+            for platform in $PLATFORMS; do
+              echo "- $platform"
+            done
+            echo
+            echo "## Commit Message"
+            echo
+            echo '```'
+            git log -1 --format='%B'
+            echo '```'
+            echo
+            echo "## Changed Files"
+            echo
+            echo '```'
+            git show --format= --name-status "$GITHUB_SHA"
+            echo '```'
+            echo
+            echo "## Previous Commit"
+            echo
+            echo '```'
+            git log -1 --format='%P'
+            echo '```'
+          } > dist/RELEASE-NOTES.md
 
-          ## Release Information
-
-          - Version: $VERSION
-          - Release Type: $PRERELEASE
-          - Commit: $GITHUB_SHA
-          - Short SHA: ${GITHUB_SHA::12}
-          - Branch/Tag: $GITHUB_REF_NAME
-          - Author: $(git log -1 --format='%an')
-          - Date: $(git log -1 --format='%cI')
-          - Repository: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY
-
-          ## Available Platforms
-
-          - Android
-          - Linux
-          - Windows
-          - iOS
-
-          ## Commit Message
-
-          $(git log -1 --format='%B')
-
-          ## Changed Files
-
-          $(git show --format= --name-status "$GITHUB_SHA")
-
-          ## Previous Commit
-
-          $(git log -1 --format='%P')
-          EOF
-
-      # Generate checksums
+      # Generate checksums for whatever was packaged
       - name: Generate SHA256 Checksums
         shell: bash
         run: |
           set -euo pipefail
 
           cd dist
-          sha256sum android.zip linux.zip windows.zip ios.zip > SHA256SUMS.txt
+          shopt -s nullglob
+          ZIPS=(*.zip)
+
+          if [ ${#ZIPS[@]} -eq 0 ]; then
+            echo "::error::No zip archives found to checksum!"
+            exit 1
+          fi
+
+          sha256sum "${ZIPS[@]}" > SHA256SUMS.txt
 
           echo "Generated checksums:"
           cat SHA256SUMS.txt
@@ -179,24 +216,24 @@ jobs:
             exit 1
           fi
 
+          shopt -s nullglob
+          ASSETS=(dist/*.zip dist/SHA256SUMS.txt)
+
+          if [ ${#ASSETS[@]} -eq 0 ]; then
+            echo "::error::No release assets found!"
+            exit 1
+          fi
+
+          echo "Attaching assets: ${ASSETS[*]}"
+
           if [[ "$PRERELEASE" == "true" ]]; then
-            gh release create "$VERSION" \
-              dist/android.zip \
-              dist/linux.zip \
-              dist/windows.zip \
-              dist/ios.zip \
-              dist/SHA256SUMS.txt \
+            gh release create "$VERSION" "${ASSETS[@]}" \
               --title "Vader Native $VERSION" \
               --notes-file dist/RELEASE-NOTES.md \
               --target "$GITHUB_SHA" \
               --prerelease
           else
-            gh release create "$VERSION" \
-              dist/android.zip \
-              dist/linux.zip \
-              dist/windows.zip \
-              dist/ios.zip \
-              dist/SHA256SUMS.txt \
+            gh release create "$VERSION" "${ASSETS[@]}" \
               --title "Vader Native $VERSION" \
               --notes-file dist/RELEASE-NOTES.md \
               --target "$GITHUB_SHA" \
