@@ -7,7 +7,11 @@ final class VaderNativeBridge:
     WKScriptMessageHandlerWithReply {
 
     static let javascriptBootstrap = """
-    window.__VADER_NATIVE_PLATFORM__ = "ios"; 
+      window.__VADER_NATIVE_PLATFORM__ = "macos";
+  window.__VADER_NATIVE_BOOTSTRAP_LOADED__ = true;
+
+  console.log("[VaderJS] Bootstrap executed");
+  console.log("[VaderJS] Platform:", window.__VADER_NATIVE_PLATFORM__);
     (() => {
       if (window.nativeCall) return;
 
