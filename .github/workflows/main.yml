@@ -66,7 +66,14 @@ jobs:
 
       # Install packaging dependencies
       - name: Install Packaging Dependencies
+        shell: bash
         run: |
+          set -euo pipefail
+
+          # Remove Microsoft apt sources that intermittently 403 on Ubuntu 26.04 runners
+          { grep -rlF packages.microsoft.com /etc/apt/sources.list.d/ || true; } \
+            | xargs -r sudo rm -f
+
           sudo apt-get update
           sudo apt-get install -y zip
 
