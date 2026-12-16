@@ -33,6 +33,8 @@ final class VaderNativeDispatcher {
             #else
             return "unknown"
             #endif
+        case "battery.getInfo":
+            return try VaderBattery.getInfo()
 
         case "system.hostname":
             return ProcessInfo.processInfo.hostName

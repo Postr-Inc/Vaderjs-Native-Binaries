@@ -1,4 +1,3 @@
-
 import Foundation
 import WebKit
 
@@ -7,38 +6,39 @@ final class VaderNativeBridge:
     WKScriptMessageHandlerWithReply {
 
     static let javascriptBootstrap = """
-  window.__VADER_NATIVE_PLATFORM__ = "macos";
-  window.__VADER_NATIVE_BOOTSTRAP_LOADED__ = true;
+        window.__VADER_NATIVE_PLATFORM__ = "macos";
+        window.__VADER_NATIVE_BOOTSTRAP_LOADED__ = true;
 
-  console.log("[VaderJS] Bootstrap executed");
-  console.log("[VaderJS] Platform:", window.__VADER_NATIVE_PLATFORM__);
-    (() => {
-      if (window.nativeCall) return;
+        console.log("[VaderJS] Bootstrap executed");
+        console.log("[VaderJS] Platform:", window.__VADER_NATIVE_PLATFORM__);
 
-      let nextId = 0;
+        (() => {
+          if (window.nativeCall) return;
 
-      window.nativeCall = async (command, args = {}) => {
-        const id = String(++nextId);
+          let nextId = 0;
 
-        try {
-          return await window.webkit.messageHandlers.vaderNative.postMessage({
-            id,
-            command,
-            args
-          });
-        } catch (error) {
-          return {
-            id,
-            ok: false,
-            error: {
-              code: "BRIDGE_ERROR",
-              message: String(error)
+          window.nativeCall = async (command, args = {}) => {
+            const id = String(++nextId);
+
+            try {
+              return await window.webkit.messageHandlers.vaderNative.postMessage({
+                id,
+                command,
+                args
+              });
+            } catch (error) {
+              return {
+                id,
+                ok: false,
+                error: {
+                  code: "BRIDGE_ERROR",
+                  message: String(error)
+                }
+              };
             }
           };
-        }
-      };
-    })();
-    """
+        })();
+        """
 
     private let dispatcher = VaderNativeDispatcher()
 
