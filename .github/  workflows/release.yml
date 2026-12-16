@@ -1,3 +1,4 @@
+
 name: Vader Native Release Pipeline
 
 on:
@@ -18,13 +19,11 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      # Checkout repository and history
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      # Determine version and release type
       - name: Determine Release Version
         id: version
         shell: bash
@@ -64,19 +63,17 @@ jobs:
           echo "Version: $VERSION"
           echo "Prerelease: $PRERELEASE"
 
-      # Install ZIP utility
       - name: Install Packaging Dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y zip
 
-      # Package platform folders
       - name: Package Platform Folders
         shell: bash
         run: |
           mkdir -p dist
 
-          for folder in android linux windows; do
+          for folder in android linux windows ios; do
             if [ -d "$folder" ]; then
               echo "Packaging $folder..."
 
@@ -84,20 +81,24 @@ jobs:
                 -x "*/.git/*" \
                    "*/node_modules/*" \
                    "*/.gradle/*" \
-                   "*/build/.cache/*" \
+                   "*/build/*" \
+                   "*/DerivedData/*" \
                    "*/.DS_Store" \
                    "*/Thumbs.db"
             else
-              echo "Warning: $folder directory not found."
+              echo "::warning::Platform folder '$folder' not found."
             fi
           done
 
-          if [ -z "$(find dist -name '*.zip' -print -quit)" ]; then
-            echo "No platform folders were packaged!"
-            exit 1
-          fi
+          EXPECTED_PLATFORMS="android linux windows ios"
 
-      # Generate release metadata
+          for platform in $EXPECTED_PLATFORMS; do
+            if [ ! -f "dist/${platform}.zip" ]; then
+              echo "::error::Missing platform archive: ${platform}.zip"
+              exit 1
+            fi
+          done
+
       - name: Generate Release Notes
         shell: bash
         env:
@@ -131,13 +132,11 @@ jobs:
           $(git log -1 --format='%P')
           EOF
 
-      # Generate checksums
       - name: Generate SHA256 Checksums
         run: |
           cd dist
           sha256sum *.zip > SHA256SUMS.txt
 
-      # Publish prerelease or stable release
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
