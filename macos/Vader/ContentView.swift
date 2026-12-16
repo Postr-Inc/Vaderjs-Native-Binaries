@@ -33,7 +33,11 @@ private struct VaderWebView: NSViewRepresentable {
         )
 
         let configuration = WKWebViewConfiguration()
+
         configuration.userContentController = contentController
+
+        // Register embedded application resource handler.
+        VaderAppLoader.configure(configuration)
 
         let webView = WKWebView(
             frame: .zero,
