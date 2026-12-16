@@ -1,4 +1,6 @@
+
 import Foundation
+import Security
 
 struct VaderNativeError: Error {
     let code: String
@@ -11,12 +13,19 @@ struct VaderNativeError: Error {
 }
 
 final class VaderNativeDispatcher {
+
     private let fileManager = FileManager.default
+
+    // MARK: - Command Dispatcher
 
     func dispatch(command: String, args: [String: Any]) throws -> Any {
         switch command {
+
+        // MARK: System
+
         case "system.platform":
             return "ios"
+
         case "system.arch":
             #if arch(arm64)
             return "arm64"
@@ -25,65 +34,139 @@ final class VaderNativeDispatcher {
             #else
             return "unknown"
             #endif
+
         case "system.hostname":
             return ProcessInfo.processInfo.hostName
+
         case "system.version":
             return ProcessInfo.processInfo.operatingSystemVersionString
+
         case "system.appId":
             return Bundle.main.bundleIdentifier ?? "com.postrinc.vader"
+
+        // MARK: Application Paths
+
         case "paths.appData":
             return try directory(.applicationSupportDirectory, name: "Vader")
+
         case "paths.appConfig":
             return try directory(.libraryDirectory, name: "Preferences/Vader")
+
         case "paths.appCache":
             return try directory(.cachesDirectory, name: "Vader")
+
         case "paths.temp":
             return NSTemporaryDirectory()
+
         case "paths.home":
             return NSHomeDirectory()
+
         case "paths.cwd":
             return Bundle.main.bundlePath
+
+        // MARK: Filesystem
+
         case "fs.exists":
             let url = try resolve(pathArgument(args, key: "path"))
             return fileManager.fileExists(atPath: url.path)
+
         case "fs.listDir":
-            let url = try resolve(pathArgument(args, key: "path"))
+            let path = args["path"] as? String ?? ""
+
+            let url: URL
+
+            if path.isEmpty {
+                url = URL(
+                    fileURLWithPath: try directory(
+                        .applicationSupportDirectory,
+                        name: "Vader"
+                    ),
+                    isDirectory: true
+                )
+            } else {
+                url = try resolve(path)
+            }
+
             return try fileManager.contentsOfDirectory(atPath: url.path)
+
         case "fs.mkdir":
             let url = try resolve(pathArgument(args, key: "path"))
-            try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
+
+            try fileManager.createDirectory(
+                at: url,
+                withIntermediateDirectories: true
+            )
+
             return true
+
         case "fs.readFile":
             let url = try resolve(pathArgument(args, key: "path"))
-            return try String(contentsOf: url, encoding: .utf8)
+
+            return try String(
+                contentsOf: url,
+                encoding: .utf8
+            )
+
         case "fs.writeFile":
             let url = try resolve(pathArgument(args, key: "path"))
+
             guard let content = args["content"] as? String else {
-                throw VaderNativeError("INVALID_ARGUMENT", "Expected a string content argument.")
+                throw VaderNativeError(
+                    "INVALID_ARGUMENT",
+                    "Expected a string content argument."
+                )
             }
+
             try fileManager.createDirectory(
                 at: url.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
-            try content.write(to: url, atomically: true, encoding: .utf8)
+
+            try content.write(
+                to: url,
+                atomically: true,
+                encoding: .utf8
+            )
+
             return true
-        case "fs.remove":
+
+        case "fs.remove", "fs.deleteFile":
             let url = try resolve(pathArgument(args, key: "path"))
-            try fileManager.removeItem(at: url)
+
+            if fileManager.fileExists(atPath: url.path) {
+                try fileManager.removeItem(at: url)
+            }
+
             return true
+
         case "fs.rename":
             let source = try resolve(pathArgument(args, key: "path"))
             let destination = try resolve(pathArgument(args, key: "newPath"))
-            try fileManager.moveItem(at: source, to: destination)
+
+            try fileManager.moveItem(
+                at: source,
+                to: destination
+            )
+
             return true
+
         case "fs.copy":
             let source = try resolve(pathArgument(args, key: "path"))
             let destination = try resolve(pathArgument(args, key: "newPath"))
-            try fileManager.copyItem(at: source, to: destination)
+
+            try fileManager.copyItem(
+                at: source,
+                to: destination
+            )
+
             return true
+
         case "fs.stat":
             let url = try resolve(pathArgument(args, key: "path"))
-            let attributes = try fileManager.attributesOfItem(atPath: url.path)
+            let attributes = try fileManager.attributesOfItem(
+                atPath: url.path
+            )
+
             return [
                 "size": (attributes[.size] as? NSNumber)?.intValue ?? 0,
                 "isDirectory": (attributes[.type] as? FileAttributeType) == .typeDirectory,
@@ -91,6 +174,51 @@ final class VaderNativeDispatcher {
                     ISO8601DateFormatter().string(from: $0)
                 } ?? ""
             ]
+
+        // MARK: Secure Storage
+
+        case "secureStore.set":
+            guard
+                let key = args["key"] as? String,
+                !key.isEmpty,
+                let value = args["value"]
+            else {
+                throw VaderNativeError(
+                    "INVALID_ARGUMENT",
+                    "Expected key and value."
+                )
+            }
+
+            try secureStoreSet(
+                key: key,
+                value: value
+            )
+
+            return true
+
+        case "secureStore.get":
+            let key = try pathArgument(args, key: "key")
+
+            return try secureStoreGet(key: key) ?? NSNull()
+
+        case "secureStore.delete":
+            let key = try pathArgument(args, key: "key")
+
+            try secureStoreDelete(key: key)
+
+            return true
+
+        case "secureStore.clear":
+            try secureStoreClear()
+
+            return true
+
+        case "secureStore.getAll":
+            return try secureStoreGetAll()
+
+        case "secureStore.isAvailable":
+            return true
+
         default:
             throw VaderNativeError(
                 "NOT_IMPLEMENTED",
@@ -99,49 +227,307 @@ final class VaderNativeDispatcher {
         }
     }
 
-    private func pathArgument(_ args: [String: Any], key: String) throws -> String {
-        guard let path = args[key] as? String, !path.isEmpty else {
-            throw VaderNativeError("INVALID_ARGUMENT", "Expected a non-empty '\(key)' path.")
+    // MARK: - Secure Storage (Keychain)
+
+    private var keychainService: String {
+        Bundle.main.bundleIdentifier ?? "com.postrinc.vader"
+    }
+
+    private func keychainBaseQuery(
+        account: String? = nil
+    ) -> [String: Any] {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService
+        ]
+
+        if let account {
+            query[kSecAttrAccount as String] = account
         }
+
+        return query
+    }
+
+    private func secureStoreSet(
+        key: String,
+        value: Any
+    ) throws {
+
+        guard JSONSerialization.isValidJSONObject(["value": value]) else {
+            throw VaderNativeError(
+                "INVALID_VALUE",
+                "Secure storage values must be JSON serializable."
+            )
+        }
+
+        let data = try JSONSerialization.data(
+            withJSONObject: value,
+            options: [.fragmentsAllowed]
+        )
+
+        let query = keychainBaseQuery(account: key)
+
+        // Update existing item.
+        let attributes: [String: Any] = [
+            kSecValueData as String: data
+        ]
+
+        let status = SecItemUpdate(
+            query as CFDictionary,
+            attributes as CFDictionary
+        )
+
+        if status == errSecItemNotFound {
+
+            // Insert new item.
+            var newItem = query
+
+            attributes.forEach {
+                newItem[$0.key] = $0.value
+            }
+
+            newItem[kSecAttrAccessible as String] =
+                kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+
+            let addStatus = SecItemAdd(
+                newItem as CFDictionary,
+                nil
+            )
+
+            guard addStatus == errSecSuccess else {
+                throw keychainError(addStatus)
+            }
+
+        } else if status != errSecSuccess {
+            throw keychainError(status)
+        }
+    }
+
+    private func secureStoreGet(
+        key: String
+    ) throws -> Any? {
+
+        var query = keychainBaseQuery(account: key)
+
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+
+        var result: CFTypeRef?
+
+        let status = SecItemCopyMatching(
+            query as CFDictionary,
+            &result
+        )
+
+        if status == errSecItemNotFound {
+            return nil
+        }
+
+        guard
+            status == errSecSuccess,
+            let data = result as? Data
+        else {
+            throw keychainError(status)
+        }
+
+        return try JSONSerialization.jsonObject(
+            with: data,
+            options: [.fragmentsAllowed]
+        )
+    }
+
+    private func secureStoreDelete(
+        key: String
+    ) throws {
+
+        let status = SecItemDelete(
+            keychainBaseQuery(account: key) as CFDictionary
+        )
+
+        guard
+            status == errSecSuccess ||
+            status == errSecItemNotFound
+        else {
+            throw keychainError(status)
+        }
+    }
+
+    private func secureStoreClear() throws {
+
+        let status = SecItemDelete(
+            keychainBaseQuery() as CFDictionary
+        )
+
+        guard
+            status == errSecSuccess ||
+            status == errSecItemNotFound
+        else {
+            throw keychainError(status)
+        }
+    }
+
+    private func secureStoreGetAll() throws -> [String: Any] {
+
+        var query = keychainBaseQuery()
+
+        query[kSecReturnAttributes as String] = true
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitAll
+
+        var result: CFTypeRef?
+
+        let status = SecItemCopyMatching(
+            query as CFDictionary,
+            &result
+        )
+
+        if status == errSecItemNotFound {
+            return [:]
+        }
+
+        guard
+            status == errSecSuccess,
+            let items = result as? [[String: Any]]
+        else {
+            throw keychainError(status)
+        }
+
+        var output: [String: Any] = [:]
+
+        for item in items {
+
+            guard
+                let key = item[kSecAttrAccount as String] as? String,
+                let data = item[kSecValueData as String] as? Data
+            else {
+                continue
+            }
+
+            output[key] = try JSONSerialization.jsonObject(
+                with: data,
+                options: [.fragmentsAllowed]
+            )
+        }
+
+        return output
+    }
+
+    private func keychainError(
+        _ status: OSStatus
+    ) -> VaderNativeError {
+
+        let message = SecCopyErrorMessageString(
+            status,
+            nil
+        ) as String? ?? "Unknown Keychain error."
+
+        return VaderNativeError(
+            "KEYCHAIN_ERROR",
+            "\(message) (OSStatus: \(status))"
+        )
+    }
+
+    // MARK: - Path Validation
+
+    private func pathArgument(
+        _ args: [String: Any],
+        key: String
+    ) throws -> String {
+
+        guard
+            let path = args[key] as? String,
+            !path.isEmpty
+        else {
+            throw VaderNativeError(
+                "INVALID_ARGUMENT",
+                "Expected a non-empty '\(key)' path."
+            )
+        }
+
         return path
     }
+
+    // MARK: - Directory Management
 
     private func directory(
         _ searchPath: FileManager.SearchPathDirectory,
         name: String
     ) throws -> String {
+
         let base = try fileManager.url(
             for: searchPath,
             in: .userDomainMask,
             appropriateFor: nil,
             create: true
         )
-        let url = base.appendingPathComponent(name, isDirectory: true)
-        try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
+
+        let url = base.appendingPathComponent(
+            name,
+            isDirectory: true
+        )
+
+        try fileManager.createDirectory(
+            at: url,
+            withIntermediateDirectories: true
+        )
+
         return url.path
     }
 
-    private func resolve(_ path: String) throws -> URL {
-        let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).standardizedFileURL
+    // MARK: - Sandbox-Safe Path Resolution
+
+    private func resolve(
+        _ path: String
+    ) throws -> URL {
+
+        let home = URL(
+            fileURLWithPath: NSHomeDirectory(),
+            isDirectory: true
+        ).standardizedFileURL
+
         let candidate: URL
 
         if path.hasPrefix("/") {
-            candidate = URL(fileURLWithPath: path).standardizedFileURL
+
+            candidate = URL(
+                fileURLWithPath: path
+            ).standardizedFileURL
+
         } else {
+
             let dataDirectory = try URL(
-                fileURLWithPath: directory(.applicationSupportDirectory, name: "Vader"),
+                fileURLWithPath: directory(
+                    .applicationSupportDirectory,
+                    name: "Vader"
+                ),
                 isDirectory: true
             )
-            candidate = dataDirectory.appendingPathComponent(path).standardizedFileURL
+
+            candidate = dataDirectory
+                .appendingPathComponent(path)
+                .standardizedFileURL
         }
 
-        // Resolve existing symbolic links before enforcing the container boundary.
-        // This also resolves symlinked parent directories when the final file does not exist yet.
-        let resolvedHome = home.resolvingSymlinksInPath().standardizedFileURL.path
-        let resolvedPath = candidate.resolvingSymlinksInPath().standardizedFileURL.path
-        guard resolvedPath == resolvedHome || resolvedPath.hasPrefix(resolvedHome + "/") else {
-            throw VaderNativeError("PATH_OUTSIDE_SANDBOX", "iOS file access is restricted to the app container.")
+        // Resolve symbolic links before enforcing container boundaries.
+
+        let resolvedHome = home
+            .resolvingSymlinksInPath()
+            .standardizedFileURL.path
+
+        let resolvedPath = candidate
+            .resolvingSymlinksInPath()
+            .standardizedFileURL.path
+
+        guard
+            resolvedPath == resolvedHome ||
+            resolvedPath.hasPrefix(resolvedHome + "/")
+        else {
+            throw VaderNativeError(
+                "PATH_OUTSIDE_SANDBOX",
+                "iOS file access is restricted to the app container."
+            )
         }
+
         return candidate
     }
 }
