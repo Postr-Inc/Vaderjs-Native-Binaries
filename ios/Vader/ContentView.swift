@@ -34,7 +34,7 @@ private struct VaderWebView: UIViewRepresentable {
             webView.isInspectable = true
         }
 
-        VaderAppLoader.loadEmbeddedApp(in: webView)
+        VaderAppLoader.loadApp(in: webView)
         return webView
     }
 
