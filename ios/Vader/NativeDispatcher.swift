@@ -1,4 +1,3 @@
-
 import Foundation
 import Security
 
@@ -43,6 +42,124 @@ final class VaderNativeDispatcher {
 
         case "system.appId":
             return Bundle.main.bundleIdentifier ?? "com.postrinc.vader"
+
+        case "system.appVersion":
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
+            let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
+            return "\(version) (\(build))"
+
+        // MARK: System Extras (methods/SystemMethods.swift)
+
+        case "system.locale":
+            return VaderSystemMethods.locale()
+
+        case "system.timezone":
+            return VaderSystemMethods.timezone()
+
+        case "system.screen":
+            return VaderSystemMethods.screen()
+
+        case "system.deviceName":
+            return VaderSystemMethods.deviceName()
+
+        case "system.isDarkMode":
+            return VaderSystemMethods.isDarkMode()
+
+        case "system.isLowPowerMode":
+            return VaderSystemMethods.isLowPowerMode()
+
+        case "system.storage":
+            return VaderSystemMethods.storage()
+
+        // MARK: Battery & Network (methods/Battery.swift, methods/Network.swift)
+
+        case "battery.getInfo":
+            return VaderBattery.getInfo()
+
+        case "network.getInfo":
+            return VaderNetwork.getInfo()
+
+        case "network.type":
+            let info = VaderNetwork.getInfo()
+            return info["type"] as? String ?? "unknown"
+
+        // MARK: App (methods/AppMethods.swift)
+
+        case "app.getInfo":
+            return VaderAppMethods.getInfo()
+
+        case "app.getPaths":
+            return try VaderAppMethods.getPaths()
+
+        case "app.openExternal":
+            let url = args["url"] as? String ?? ""
+            try VaderAppMethods.openExternal(url)
+            return true
+
+        case "app.revealInFinder":
+            // revealInFinder is macOS only, but keep the case so JS doesn't throw NOT_IMPLEMENTED
+            throw VaderNativeError(
+                "NOT_SUPPORTED",
+                "revealInFinder is only supported on macOS."
+            )
+
+        case "app.setWindowTitle":
+            let title = args["title"] as? String ?? ""
+            VaderAppMethods.setWindowTitle(title)
+            return true
+
+        // MARK: Clipboard (methods/Clipboard.swift)
+
+        case "clipboard.read":
+            return VaderClipboard.read()
+
+        case "clipboard.write":
+            let text = args["text"] as? String ?? ""
+            return VaderClipboard.write(text)
+
+        // MARK: Haptics (methods/Haptics.swift)
+
+        case "haptics.light":
+            return VaderHaptics.trigger(.light)
+
+        case "haptics.medium":
+            return VaderHaptics.trigger(.medium)
+
+        case "haptics.success":
+            return VaderHaptics.trigger(.success)
+
+        case "haptics.error":
+            return VaderHaptics.trigger(.error)
+
+        // MARK: Notifications (methods/Notifications.swift)
+
+        case "notifications.permission":
+            return try VaderNotifications.requestPermission()
+
+        case "notifications.schedule":
+            let title = args["title"] as? String ?? "Notification"
+            let body = args["body"] as? String ?? ""
+            let delay = (args["delay"] as? Double) ?? 1
+            try VaderNotifications.schedule(title: title, body: body, delaySeconds: delay)
+            return true
+
+        // MARK: Share (methods/Share.swift)
+
+        case "share.text":
+            let text = args["text"] as? String ?? ""
+            let title = args["title"] as? String
+            try VaderShare.text(text, title: title)
+            return true
+
+        // MARK: Crypto (methods/CryptoMethods.swift)
+
+        case "crypto.randomBytes":
+            let count = args["count"] as? Int ?? 32
+            return VaderCryptoMethods.randomBytes(count)
+
+        case "crypto.sha256":
+            let input = args["input"] as? String ?? ""
+            return VaderCryptoMethods.sha256(input)
 
         // MARK: Application Paths
 
